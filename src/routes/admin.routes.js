@@ -1,0 +1,211 @@
+import { Router } from 'express';
+import { supabase } from '../config/supabase.js';
+import { requireAuth, requireRole } from '../middleware/auth.js';
+import { normalizePhoneVE } from '../utils/phone.js';
+import { notifyRoles } from '../services/notifications.js';
+
+const router = Router();
+
+const ROLE_CARGOS = {
+  master: 'Masterusuario',
+  direccion_general: 'Dirección General',
+  director_comercial: 'Director Comercial',
+  gerente_operaciones: 'Gerente de Operaciones',
+  asistente_operaciones: 'Asistente de Operaciones',
+  admin_rrhh: 'Líder Administrativo y RRHH',
+  disenador: 'Diseño',
+  ventas: 'Ventas',
+  logistica: 'Logística',
+  fabricacion: 'Fabricación',
+  instalacion: 'Instalación',
+  pendiente: 'Pendiente de Aprobación'
+};
+
+router.get(
+  '/users',
+  requireAuth,
+  requireRole('direccion_general', 'admin_rrhh', 'director_comercial', 'gerente_operaciones'),
+  async (req, res) => {
+    try {
+      let query = supabase
+        .from('profiles')
+        .select('id, email, nombre, telefono, rol, cargo, activo, created_at')
+        .order('activo', { ascending: true })
+        .order('nombre', { ascending: true });
+
+      if (req.user.rol !== 'master') {
+        query = query.neq('rol', 'master');
+      }
+
+      const { data, error } = await query;
+      if (error) throw error;
+      res.json({ users: data || [] });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  }
+);
+
+router.post(
+  '/users',
+  requireAuth,
+  requireRole('direccion_general', 'admin_rrhh'),
+  async (req, res) => {
+    try {
+      const { email, password, nombre, telefono, rol } = req.body;
+      if (!email || !password || !nombre || !rol) {
+        return res.status(400).json({ error: 'email, password, nombre y rol son obligatorios.' });
+      }
+      if (!ROLE_CARGOS[rol]) {
+        return res.status(400).json({ error: 'Rol no válido.' });
+      }
+      if (rol === 'master' && req.user.rol !== 'master') {
+        return res.status(403).json({ error: 'Solo Masterusuario puede asignar el rol master.' });
+      }
+
+      const telNorm = normalizePhoneVE(telefono);
+
+      const { data: created, error: createErr } = await supabase.auth.admin.createUser({
+        email: email.trim().toLowerCase(),
+        password,
+        email_confirm: true,
+        user_metadata: { nombre: nombre.trim(), telefono: telNorm }
+      });
+
+      if (createErr) throw createErr;
+
+      const userId = created.user.id;
+      const cargo = ROLE_CARGOS[rol];
+
+      const { data: profile, error: profErr } = await supabase
+        .from('profiles')
+        .upsert({
+          id: userId,
+          email: email.trim().toLowerCase(),
+          nombre: nombre.trim(),
+          telefono: telNorm,
+          rol,
+          cargo,
+          activo: rol !== 'pendiente'
+        })
+        .select()
+        .single();
+
+      if (profErr) throw profErr;
+
+      await notifyRoles({
+        roles: ['admin_rrhh', 'direccion_general'],
+        excludeUserId: req.user.id,
+        pushTitle: '👤 Nuevo Usuario Registrado',
+        pushBody: `${profile.nombre} fue dado de alta como ${cargo}.`,
+        waText: `👤 *Nuevo Usuario en el Sistema*\n*Nombre:* ${profile.nombre}\n*Cargo:* ${cargo}\n*Email:* ${profile.email}`
+      });
+
+      res.status(201).json({ ok: true, user: profile });
+    } catch (err) {
+      console.error('[ADMIN CREATE USER] Error:', err.message);
+      res.status(400).json({ error: err.message });
+    }
+  }
+);
+
+router.patch(
+  '/users/:id',
+  requireAuth,
+  requireRole('direccion_general', 'admin_rrhh'),
+  async (req, res) => {
+    try {
+      const targetId = req.params.id;
+      const { nombre, telefono, rol, activo } = req.body;
+
+      const { data: target, error: targetErr } = await supabase
+        .from('profiles')
+        .select('id, rol')
+        .eq('id', targetId)
+        .single();
+
+      if (targetErr || !target) {
+        return res.status(404).json({ error: 'Usuario no encontrado.' });
+      }
+      if (target.rol === 'master' && req.user.rol !== 'master') {
+        return res.status(403).json({ error: 'No puedes modificar a un Masterusuario.' });
+      }
+      if (rol === 'master' && req.user.rol !== 'master') {
+        return res.status(403).json({ error: 'No puedes promover usuarios a Masterusuario.' });
+      }
+      if (targetId === req.user.id && activo === false) {
+        return res.status(400).json({ error: 'No puedes desactivar tu propia cuenta.' });
+      }
+
+      const updates = { updated_at: new Date().toISOString() };
+      if (nombre !== undefined) updates.nombre = String(nombre).trim();
+      if (telefono !== undefined) updates.telefono = normalizePhoneVE(telefono);
+      if (rol !== undefined) {
+        if (!ROLE_CARGOS[rol]) return res.status(400).json({ error: 'Rol no válido.' });
+        updates.rol = rol;
+        updates.cargo = ROLE_CARGOS[rol];
+      }
+      if (activo !== undefined) updates.activo = Boolean(activo);
+
+      const { data: updated, error: updErr } = await supabase
+        .from('profiles')
+        .update(updates)
+        .eq('id', targetId)
+        .select()
+        .single();
+
+      if (updErr) throw updErr;
+      res.json({ ok: true, user: updated });
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  }
+);
+
+router.delete(
+  '/users/:id',
+  requireAuth,
+  requireRole('direccion_general', 'admin_rrhh'),
+  async (req, res) => {
+    try {
+      const targetId = req.params.id;
+      if (targetId === req.user.id) {
+        return res.status(400).json({ error: 'No puedes eliminar tu propia cuenta.' });
+      }
+
+      const { data: target } = await supabase
+        .from('profiles')
+        .select('id, nombre, email, rol, cargo')
+        .eq('id', targetId)
+        .single();
+
+      if (!target) {
+        return res.status(404).json({ error: 'Usuario no encontrado.' });
+      }
+      if (target.rol === 'master' && req.user.rol !== 'master') {
+        return res.status(403).json({ error: 'No tienes permisos para eliminar este usuario.' });
+      }
+
+      await supabase.from('fcm_tokens').delete().eq('user_id', targetId);
+      await supabase.from('notificaciones').delete().eq('user_id', targetId);
+
+      const { error } = await supabase.auth.admin.deleteUser(targetId);
+      if (error) throw error;
+
+      await notifyRoles({
+        roles: ['admin_rrhh', 'direccion_general'],
+        excludeUserId: req.user.id,
+        pushTitle: '🗑️ Usuario Eliminado',
+        pushBody: `${target.nombre} (${target.cargo}) fue eliminado del sistema.`,
+        waText: `🗑️ *Usuario Eliminado*\n*Usuario:* ${target.nombre}\n*Cargo:* ${target.cargo}\n*Email:* ${target.email}`
+      });
+
+      res.json({ ok: true, message: 'Usuario eliminado con éxito.' });
+    } catch (err) {
+      console.error('[ADMIN DELETE USER] Error:', err.message);
+      res.status(500).json({ error: err.message });
+    }
+  }
+);
+
+export default router;

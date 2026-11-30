@@ -1,0 +1,35 @@
+{
+  "$schema": "https://repomix.com/schemas/latest/schema.json",
+  "output": {
+    "filePath": "repomix-globals-backend.md",
+    "style": "markdown",
+    "topFilesLength": 20
+  },
+  "ignore": {
+    "useGitignore": true,
+    "useDefaultPatterns": true,
+    "customPatterns": [
+      ".chrome-libs/**",
+      ".wwebjs_cache/**",
+      ".wwebjs_auth/**",
+      "pnpm-lock.yaml",
+      "firebase-service-account.json",
+      ".env",
+      ".env.*",
+      "qr.txt",
+      "wa_qr.log",
+      "*.cjs",
+      "*.py",
+      "check_projects.js",
+      "create_table.js",
+      "rewrite.js",
+      "test.js",
+      "test2.js",
+      "test3.js",
+      "repomix-*.md"
+    ]
+  },
+  "security": {
+    "enableSecurityCheck": true
+  }
+}

@@ -1,4 +1,5 @@
+blockExoticSubdeps: false
+
 allowBuilds:
-  '@firebase/util': set this to true or false
-  protobufjs: set this to true or false
-  puppeteer: true
+  '@firebase/util': true
+  protobufjs: true

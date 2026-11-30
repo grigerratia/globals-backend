@@ -1,0 +1,374 @@
+import qrcodeData from 'qrcode';
+import pino from 'pino';
+import {
+  default as makeWASocket,
+  DisconnectReason,
+  initAuthCreds,
+  BufferJSON,
+  proto
+} from '@whiskeysockets/baileys';
+import { supabase } from '../config/supabase.js';
+
+let clientSocket = null;
+let waState = 'DISCONNECTED';
+let latestQrDataUrl = null;
+let isReconnecting = false;
+let isShuttingDown = false;
+let manualDisconnected = false;
+let savedMessageHandler = null;
+let pendingDbWrites = Promise.resolve();
+
+export const botSentMessageIds = new Set();
+
+const waMessageQueue = [];
+let isProcessingWaQueue = false;
+const verifiedJidCache = new Map(); // rawJid -> { jid, exists, expiresAt }
+
+export function registerWhatsAppHandler(onMessage) {
+  if (typeof onMessage === 'function') {
+    savedMessageHandler = onMessage;
+  }
+}
+
+export function getWhatsAppStatus() {
+  return {
+    status: waState,
+    qr: latestQrDataUrl,
+    manualDisconnected,
+    connectedPhone: clientSocket?.user?.id ? clientSocket.user.id.split(':')[0] : null
+  };
+}
+
+export function isWhatsAppConnected() {
+  return Boolean(clientSocket && waState === 'CONNECTED');
+}
+
+function enqueueDbWrite(fn) {
+  pendingDbWrites = pendingDbWrites.then(fn).catch((err) => {
+    console.error('[WA AUTH] Error en escritura a Supabase:', err.message);
+  });
+  return pendingDbWrites;
+}
+
+async function resolveCanonicalJid(jid) {
+  if (!jid || jid.includes('@lid') || jid.includes('@g.us')) return jid;
+  if (!clientSocket || waState !== 'CONNECTED') return jid;
+
+  const cached = verifiedJidCache.get(jid);
+  if (cached && cached.expiresAt > Date.now()) {
+    if (!cached.exists) throw new Error(`Número no registrado en WhatsApp (${jid})`);
+    return cached.jid;
+  }
+
+  try {
+    const results = await clientSocket.onWhatsApp(jid);
+    const match = Array.isArray(results) ? results[0] : null;
+    if (match && match.exists) {
+      const canonical = match.jid || jid;
+      verifiedJidCache.set(jid, { jid: canonical, exists: true, expiresAt: Date.now() + 30 * 60 * 1000 });
+      return canonical;
+    }
+    if (match && match.exists === false) {
+      verifiedJidCache.set(jid, { jid, exists: false, expiresAt: Date.now() + 10 * 60 * 1000 });
+      throw new Error(`Número no registrado en WhatsApp (${jid})`);
+    }
+  } catch (err) {
+    if (err.message.includes('no registrado')) throw err;
+    console.warn('[WA] No se pudo verificar onWhatsApp, enviando al JID directo:', err.message);
+  }
+  return jid;
+}
+
+async function processWaQueue() {
+  if (isProcessingWaQueue) return;
+  isProcessingWaQueue = true;
+
+  while (waMessageQueue.length > 0 && !isShuttingDown && !manualDisconnected) {
+    const { jid, message, resolve, reject } = waMessageQueue.shift();
+    try {
+      if (clientSocket && waState === 'CONNECTED') {
+        const targetJid = await resolveCanonicalJid(jid);
+        const result = await clientSocket.sendMessage(targetJid, message);
+        if (result?.key?.id) {
+          botSentMessageIds.add(result.key.id);
+          setTimeout(() => botSentMessageIds.delete(result.key.id), 10 * 60 * 1000);
+        }
+        console.log(`[WA] Mensaje enviado a ${targetJid}`);
+        resolve(result);
+      } else {
+        reject(new Error('WhatsApp no está conectado'));
+      }
+    } catch (err) {
+      console.error('[WA Queue] Error enviando mensaje a', jid, '-', err.message);
+      reject(err);
+    }
+
+    if (waMessageQueue.length > 0) {
+      await new Promise((r) => setTimeout(r, 3500 + Math.random() * 3500));
+    }
+  }
+
+  isProcessingWaQueue = false;
+}
+
+export function sendWhatsAppMessage(jid, message) {
+  return new Promise((resolve, reject) => {
+    waMessageQueue.push({ jid, message, resolve, reject });
+    processWaQueue();
+  });
+}
+
+async function useSupabaseAuthState(tableName = 'whatsapp_auth') {
+  const writeSingle = (data, id) =>
+    enqueueDbWrite(async () => {
+      if (manualDisconnected) return;
+      const jsonObj = JSON.parse(JSON.stringify(data, BufferJSON.replacer));
+      const { error } = await supabase.from(tableName).upsert({ id, data: jsonObj });
+      if (error) throw error;
+    });
+
+  const readData = async (id) => {
+    try {
+      const { data, error } = await supabase
+        .from(tableName)
+        .select('data')
+        .eq('id', id)
+        .single();
+      if (error || !data) return null;
+      return JSON.parse(JSON.stringify(data.data), BufferJSON.reviver);
+    } catch {
+      return null;
+    }
+  };
+
+  const creds = (await readData('creds')) || initAuthCreds();
+  const keysCache = new Map();
+
+  return {
+    state: {
+      creds,
+      keys: {
+        get: async (type, ids) => {
+          const data = {};
+          const missingKeys = [];
+
+          for (const id of ids) {
+            const key = `${type}-${id}`;
+            if (keysCache.has(key)) {
+              let value = keysCache.get(key);
+              if (type === 'app-state-sync-key' && value) {
+                value = proto.Message.AppStateSyncKeyData.fromObject(value);
+              }
+              data[id] = value;
+            } else {
+              missingKeys.push({ id, key });
+            }
+          }
+
+          if (missingKeys.length > 0) {
+            const { data: rows } = await supabase
+              .from(tableName)
+              .select('id, data')
+              .in('id', missingKeys.map((m) => m.key));
+
+            const rowMap = new Map((rows || []).map((r) => [r.id, r.data]));
+            for (const { id, key } of missingKeys) {
+              const raw = rowMap.get(key);
+              let value = raw ? JSON.parse(JSON.stringify(raw), BufferJSON.reviver) : null;
+              if (value) keysCache.set(key, value);
+              if (type === 'app-state-sync-key' && value) {
+                value = proto.Message.AppStateSyncKeyData.fromObject(value);
+              }
+              data[id] = value;
+            }
+          }
+
+          return data;
+        },
+        set: async (data) => {
+          const rowsToUpsert = [];
+          const idsToDelete = [];
+
+          for (const category in data) {
+            for (const id in data[category]) {
+              const value = data[category][id];
+              const key = `${category}-${id}`;
+              if (value) {
+                keysCache.set(key, value);
+                rowsToUpsert.push({
+                  id: key,
+                  data: JSON.parse(JSON.stringify(value, BufferJSON.replacer))
+                });
+              } else {
+                keysCache.delete(key);
+                idsToDelete.push(key);
+              }
+            }
+          }
+
+          await enqueueDbWrite(async () => {
+            if (manualDisconnected) return;
+            if (rowsToUpsert.length > 0) {
+              const { error } = await supabase.from(tableName).upsert(rowsToUpsert);
+              if (error) throw error;
+            }
+            if (idsToDelete.length > 0) {
+              const { error } = await supabase.from(tableName).delete().in('id', idsToDelete);
+              if (error) throw error;
+            }
+          });
+        }
+      }
+    },
+    saveCreds: () => writeSingle(creds, 'creds')
+  };
+}
+
+export async function disconnectWhatsApp({ clearSession = true } = {}) {
+  console.log('[WHATSAPP] Desconexión manual solicitada...');
+  manualDisconnected = true;
+  waState = 'DISCONNECTED';
+  latestQrDataUrl = null;
+  verifiedJidCache.clear();
+
+  // Vaciar cola pendiente
+  while (waMessageQueue.length > 0) {
+    const item = waMessageQueue.shift();
+    item.reject(new Error('WhatsApp desconectado manualmente'));
+  }
+
+  const sock = clientSocket;
+  clientSocket = null;
+
+  if (sock) {
+    try {
+      if (clearSession && typeof sock.logout === 'function') {
+        await Promise.race([
+          sock.logout(),
+          new Promise((r) => setTimeout(r, 4000))
+        ]);
+      }
+    } catch (err) {
+      console.warn('[WHATSAPP] Logout directo omitido:', err.message);
+    }
+    try {
+      sock.end?.(undefined);
+    } catch {
+      // Silencioso
+    }
+  }
+
+  await pendingDbWrites;
+
+  if (clearSession) {
+    const { error } = await supabase.from('whatsapp_auth').delete().neq('id', 'nada');
+    if (error) {
+      console.error('[WHATSAPP] Error limpiando whatsapp_auth:', error.message);
+    } else {
+      console.log('[WHATSAPP] Sesión desvinculada y credenciales borradas de Supabase.');
+    }
+  }
+
+  return getWhatsAppStatus();
+}
+
+export async function reconnectWhatsApp() {
+  console.log('[WHATSAPP] Reconexión manual solicitada...');
+  manualDisconnected = false;
+  isShuttingDown = false;
+  isReconnecting = false;
+  latestQrDataUrl = null;
+  waState = 'CONNECTING';
+  connectToWhatsApp(savedMessageHandler);
+  return getWhatsAppStatus();
+}
+
+export async function closeWhatsAppGracefully() {
+  isShuttingDown = true;
+  console.log('[WHATSAPP] Cerrando socket y esperando escrituras en Supabase...');
+  try {
+    await pendingDbWrites;
+    if (clientSocket?.ws) {
+      clientSocket.end(undefined);
+    }
+  } catch (err) {
+    console.error('[WHATSAPP] Error en cierre limpio:', err.message);
+  }
+}
+
+export async function connectToWhatsApp(onMessage) {
+  if (typeof onMessage === 'function') savedMessageHandler = onMessage;
+  if (isReconnecting || isShuttingDown || manualDisconnected) return;
+  isReconnecting = true;
+  waState = 'CONNECTING';
+
+  try {
+    const { state, saveCreds } = await useSupabaseAuthState('whatsapp_auth');
+
+    const sock = makeWASocket({
+      auth: state,
+      printQRInTerminal: false,
+      logger: pino({ level: 'silent' })
+    });
+
+    clientSocket = sock;
+    isReconnecting = false;
+
+    sock.ev.on('creds.update', saveCreds);
+
+    sock.ev.on('messages.upsert', async (event) => {
+      if (manualDisconnected) return;
+      if (typeof savedMessageHandler === 'function') {
+        await savedMessageHandler(event);
+      }
+    });
+
+    sock.ev.on('connection.update', async (update) => {
+      const { connection, lastDisconnect, qr } = update;
+      if (manualDisconnected) return;
+
+      if (qr) {
+        waState = 'QR_READY';
+        try {
+          latestQrDataUrl = await qrcodeData.toDataURL(qr);
+        } catch (err) {
+          console.error('[WHATSAPP] Error generando QR:', err.message);
+        }
+      }
+
+      if (connection === 'close') {
+        waState = 'DISCONNECTED';
+        if (isShuttingDown || manualDisconnected) return;
+
+        const statusCode = lastDisconnect?.error?.output?.statusCode;
+
+        if (statusCode === DisconnectReason.connectionReplaced) {
+          console.warn('[WHATSAPP] Código 440: otra instancia tomó la sesión. Deteniendo reconexión.');
+          return;
+        }
+
+        const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
+        console.log('[WHATSAPP] Conexión cerrada. Reconectar:', shouldReconnect, 'Código:', statusCode);
+
+        if (shouldReconnect) {
+          setTimeout(() => connectToWhatsApp(savedMessageHandler), 3000);
+        } else {
+          console.log('[WHATSAPP] Sesión cerrada (loggedOut). Limpiando credenciales...');
+          latestQrDataUrl = null;
+          await supabase.from('whatsapp_auth').delete().neq('id', 'nada');
+          setTimeout(() => connectToWhatsApp(savedMessageHandler), 4000);
+        }
+      } else if (connection === 'open') {
+        console.log('[WHATSAPP] Conectado y listo.');
+        waState = 'CONNECTED';
+        latestQrDataUrl = null;
+      }
+    });
+  } catch (err) {
+    isReconnecting = false;
+    console.error('[WHATSAPP] Error al iniciar conexión:', err.message);
+    if (!isShuttingDown && !manualDisconnected) {
+      setTimeout(() => connectToWhatsApp(savedMessageHandler), 5000);
+    }
+  }
+}
