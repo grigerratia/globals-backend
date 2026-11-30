@@ -186,9 +186,37 @@ router.delete(
         return res.status(403).json({ error: 'No tienes permisos para eliminar este usuario.' });
       }
 
+      // 1. Limpiar sesiones push y notificaciones personales
       await supabase.from('fcm_tokens').delete().eq('user_id', targetId);
       await supabase.from('notificaciones').delete().eq('user_id', targetId);
 
+      // 2. Desvincular sin perder historial ni trabajos de la empresa
+      await supabase
+        .from('propuestas_diseno')
+        .update({ disenador_id: null, estado: 'por_asignar' })
+        .eq('disenador_id', targetId)
+        .in('estado', ['en_diseno', 'cambios_solicitados']);
+
+      await supabase.from('propuestas_diseno').update({ disenador_id: null }).eq('disenador_id', targetId);
+      await supabase.from('propuestas_diseno').update({ creado_por: null }).eq('creado_por', targetId);
+      await supabase.from('propuestas_diseno').update({ aprobado_por: null }).eq('aprobado_por', targetId);
+      await supabase.from('propuesta_versiones').update({ subido_por: null }).eq('subido_por', targetId);
+      await supabase.from('propuesta_versiones').update({ revisado_por: null }).eq('revisado_por', targetId);
+      await supabase.from('propuesta_mensajes').update({ usuario_id: null }).eq('usuario_id', targetId);
+      await supabase.from('levantamientos').update({ responsable_id: null }).eq('responsable_id', targetId);
+      await supabase.from('levantamientos').update({ creado_por: null }).eq('creado_por', targetId);
+      await supabase.from('designer_goals_config').update({ updated_by: null }).eq('updated_by', targetId);
+
+      const { error: auditNullErr } = await supabase
+        .from('audit_logs')
+        .update({ usuario_id: null })
+        .eq('usuario_id', targetId);
+
+      if (auditNullErr) {
+        await supabase.from('audit_logs').delete().eq('usuario_id', targetId);
+      }
+
+      // 3. Eliminar cuenta de autenticación (y perfil en cascada)
       const { error } = await supabase.auth.admin.deleteUser(targetId);
       if (error) throw error;
 
