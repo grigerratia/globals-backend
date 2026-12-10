@@ -13,7 +13,96 @@ const ROLES_PHASE_KEYWORDS = {
 };
 
 export function startCronJobs() {
-  // 8:00 AM - Resumen diario de proyectos por persona
+  // 8:00 AM - Recordatorio diario de Pendientes sin completar por usuario (Push + WhatsApp)
+  cron.schedule('0 8 * * *', async () => {
+    console.log('[CRON 8:00AM] Enviando resumen matutino de pendientes...');
+    try {
+      const { data: tasks, error } = await supabase
+        .from('pendientes')
+        .select('id, user_id, titulo, fecha_limite')
+        .eq('completado', false)
+        .order('fecha_limite', { ascending: true, nullsFirst: false });
+
+      if (error) {
+        console.warn('[CRON 8:00AM] No se pudieron leer pendientes:', error.message);
+        return;
+      }
+      if (!tasks?.length) return;
+
+      const byUser = new Map();
+      for (const t of tasks) {
+        if (!t.user_id) continue;
+        if (!byUser.has(t.user_id)) byUser.set(t.user_id, []);
+        byUser.get(t.user_id).push(t);
+      }
+
+      const profiles = await getProfilesByIds([...byUser.keys()]);
+      const now = Date.now();
+      const SOON_MS = 48 * 60 * 60 * 1000;
+
+      const formatLimit = (iso) => {
+        if (!iso) return '';
+        try {
+          return new Date(iso).toLocaleDateString('es-VE', {
+            day: '2-digit',
+            month: 'short',
+            timeZone: 'America/Caracas'
+          });
+        } catch {
+          return '';
+        }
+      };
+
+      for (const profile of profiles) {
+        const userTasks = byUser.get(profile.id) || [];
+        if (userTasks.length === 0) continue;
+
+        const vencidas = [];
+        const pronto = [];
+        const normales = [];
+
+        for (const t of userTasks) {
+          if (t.fecha_limite) {
+            const diff = new Date(t.fecha_limite).getTime() - now;
+            const dateTxt = formatLimit(t.fecha_limite);
+            const label = dateTxt ? `${t.titulo} (${dateTxt})` : t.titulo;
+            if (diff < 0) vencidas.push(label);
+            else if (diff <= SOON_MS) pronto.push(label);
+            else normales.push(label);
+          } else {
+            normales.push(t.titulo);
+          }
+        }
+
+        const firstName = (profile.nombre || '').split(' ')[0] || 'Hola';
+        const sections = [];
+        if (vencidas.length) sections.push(`🔴 *Vencidas (${vencidas.length})*\n${vencidas.map((x) => `• ${x}`).join('\n')}`);
+        if (pronto.length) sections.push(`🟡 *Por vencer (${pronto.length})*\n${pronto.map((x) => `• ${x}`).join('\n')}`);
+        if (normales.length) sections.push(`• *Pendientes (${normales.length})*\n${normales.map((x) => `• ${x}`).join('\n')}`);
+
+        const waText = `☀️ Buenos días, ${firstName}. Tienes *${userTasks.length}* pendiente${userTasks.length === 1 ? '' : 's'} sin completar:\n\n${sections.join('\n\n')}`;
+        const pushSummary = [
+          vencidas.length ? `${vencidas.length} vencida${vencidas.length === 1 ? '' : 's'}` : '',
+          pronto.length ? `${pronto.length} por vencer` : '',
+          normales.length ? `${normales.length} pendiente${normales.length === 1 ? '' : 's'}` : ''
+        ]
+          .filter(Boolean)
+          .join(' · ');
+
+        await notifyProfiles({
+          profiles: [profile],
+          pushTitle: `Tienes ${userTasks.length} pendiente${userTasks.length === 1 ? '' : 's'} hoy`,
+          pushBody: `${pushSummary}: ${userTasks.slice(0, 3).map((t) => t.titulo).join(', ')}${userTasks.length > 3 ? '...' : ''}`,
+          waText,
+          data: { type: 'pendientes' }
+        });
+      }
+    } catch (err) {
+      console.error('[CRON 8:00AM] Error en resumen de pendientes:', err.message);
+    }
+  }, { timezone: 'America/Caracas' });
+
+  // 8:15 AM - Resumen diario de proyectos por persona
   cron.schedule('15 8 * * *', async () => {
     console.log('[CRON 8:15AM] Ejecutando resumen diario...');
     const { data: proyectos, error } = await supabase

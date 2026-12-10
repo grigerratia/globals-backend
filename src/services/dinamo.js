@@ -86,9 +86,9 @@ async function writeAudit(user, accion, detalles = {}) {
   }
 }
 
-async function buildLiveSnapshot() {
+async function buildLiveSnapshot(user) {
   const t0 = Date.now();
-  const [colsRes, proysRes, propsRes, profsRes, levsRes, goalsProgress] = await Promise.all([
+  const [colsRes, proysRes, propsRes, profsRes, levsRes, pendRes, goalsProgress] = await Promise.all([
     supabase.from('columnas').select('nombre, orden').order('orden', { ascending: true }),
     supabase
       .from('proyectos')
@@ -114,6 +114,15 @@ async function buildLiveSnapshot() {
       .select('id, cliente_empresa, tipo_trabajo, medidas, ubicacion, responsable_nombre, estado, created_at')
       .order('created_at', { ascending: false })
       .limit(20),
+    user?.id
+      ? supabase
+          .from('pendientes')
+          .select('id, titulo, descripcion, fecha_limite, completado')
+          .eq('user_id', user.id)
+          .order('completado', { ascending: true })
+          .order('fecha_limite', { ascending: true, nullsFirst: false })
+          .limit(35)
+      : Promise.resolve({ data: [], error: null }),
     computeDesignerGoalsProgress().catch(() => null)
   ]);
 
@@ -215,8 +224,16 @@ async function buildLiveSnapshot() {
       }
     : null;
 
-  console.log(`[DINAMO] Snapshot listo en ${Date.now() - t0}ms (${proyectos.length} proy, ${propuestas.length} prop, ${levantamientos.length} lev)`);
-  return { columnas, proyectos, propuestas, levantamientos, metas_diseno, disenadores, profiles };
+  const pendientes = (pendRes?.error ? [] : pendRes?.data || []).map((t) => ({
+    id: t.id,
+    titulo: t.titulo,
+    descripcion: t.descripcion || '',
+    fecha_limite: t.fecha_limite || null,
+    completado: Boolean(t.completado)
+  }));
+
+  console.log(`[DINAMO] Snapshot listo en ${Date.now() - t0}ms (${proyectos.length} proy, ${propuestas.length} prop, ${levantamientos.length} lev, ${pendientes.length} pend)`);
+  return { columnas, proyectos, propuestas, levantamientos, pendientes, metas_diseno, disenadores, profiles };
 }
 
 function buildSystemInstruction(user, snapshot) {
@@ -252,11 +269,17 @@ HERRAMIENTAS:
 10. "levantamiento_a_proyecto": { "levantamiento_id": "uuid", "columna_destino": string|null }
 11. "configurar_meta_diseno": { "meta_cantidad": number|null, "periodo_dias": number|null, "activo": boolean|null, "reiniciar_periodo": boolean }
 12. "enviar_reporte_metas": {}
+13. "crear_pendiente": { "titulo": "string", "descripcion": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|null, "dias_limite": number|null }
+  - Úsala cuando el usuario pida anotar, guardar o recordar una tarea personal o pendiente. Si menciona "hoy" usa la fecha de hoy; si menciona "mañana" usa dias_limite: 1; si menciona una fecha/hora específica, pásala en fecha_limite.
+14. "completar_pendiente": { "pendiente_id": "uuid", "completado": boolean }
+15. "editar_pendiente": { "pendiente_id": "uuid", "titulo": string|null, "descripcion": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|"null"|null }
+16. "eliminar_pendiente": { "pendiente_id": "uuid" }
 
 DATOS EN VIVO:
 - Columnas: ${JSON.stringify(snapshot.columnas)}
 - Diseñadores (con carga real): ${JSON.stringify(snapshot.disenadores)}
 - Metas de Diseño: ${JSON.stringify(snapshot.metas_diseno)}
+- Mis Pendientes (${snapshot.pendientes.length}): ${JSON.stringify(snapshot.pendientes)}
 - Levantamientos (${snapshot.levantamientos.length}): ${JSON.stringify(snapshot.levantamientos)}
 - Proyectos (${snapshot.proyectos.length}): ${JSON.stringify(snapshot.proyectos)}
 - Propuestas (${snapshot.propuestas.length}): ${JSON.stringify(snapshot.propuestas)}`;
@@ -838,6 +861,106 @@ async function executeTool(tool, user, snapshot) {
     };
   }
 
+  if (name === 'crear_pendiente') {
+    const titulo = String(args.titulo || '').trim();
+    if (!titulo) {
+      return { reply: 'Necesito saber qué tarea quieres anotar en tus pendientes.', mutated: false };
+    }
+    const fechaLimiteIso = parseCaracasDeadline(args.fecha_limite, args.dias_limite ?? null);
+    const { data: created, error } = await supabase
+      .from('pendientes')
+      .insert([
+        {
+          user_id: user.id,
+          titulo,
+          descripcion: String(args.descripcion || '').trim(),
+          fecha_limite: fechaLimiteIso,
+          completado: false
+        }
+      ])
+      .select('id, titulo, fecha_limite')
+      .single();
+
+    if (error) throw error;
+    const limiteTxt = created.fecha_limite
+      ? ` con límite ${new Date(created.fecha_limite).toLocaleDateString('es-VE', { day: '2-digit', month: 'short', timeZone: 'America/Caracas' })}`
+      : '';
+    return {
+      reply: `Listo, anoté en tus pendientes: **${created.titulo}**${limiteTxt}.`,
+      mutated: true
+    };
+  }
+
+  if (name === 'completar_pendiente') {
+    const target = (snapshot.pendientes || []).find((t) => String(t.id) === String(args.pendiente_id));
+    if (!target) {
+      return { reply: 'No encontré esa tarea en tus pendientes.', mutated: false };
+    }
+    const done = args.completado !== false;
+    const { error } = await supabase
+      .from('pendientes')
+      .update({
+        completado: done,
+        completado_at: done ? new Date().toISOString() : null,
+        updated_at: new Date().toISOString()
+      })
+      .eq('id', target.id)
+      .eq('user_id', user.id);
+
+    if (error) throw error;
+    return {
+      reply: done
+        ? `Listo, marqué como completado: **${target.titulo}**.`
+        : `Listo, reabrí el pendiente: **${target.titulo}**.`,
+      mutated: true
+    };
+  }
+
+  if (name === 'editar_pendiente') {
+    const target = (snapshot.pendientes || []).find((t) => String(t.id) === String(args.pendiente_id));
+    if (!target) {
+      return { reply: 'No encontré ese pendiente para editarlo.', mutated: false };
+    }
+    const updates = { updated_at: new Date().toISOString() };
+    if (args.titulo) updates.titulo = String(args.titulo).trim();
+    if (args.descripcion !== undefined && args.descripcion !== null) {
+      updates.descripcion = String(args.descripcion).trim();
+    }
+    if (args.fecha_limite !== undefined && args.fecha_limite !== null) {
+      updates.fecha_limite = args.fecha_limite === 'null' ? null : parseCaracasDeadline(args.fecha_limite, null);
+    }
+
+    const { error } = await supabase
+      .from('pendientes')
+      .update(updates)
+      .eq('id', target.id)
+      .eq('user_id', user.id);
+
+    if (error) throw error;
+    return {
+      reply: `Listo, actualicé tu pendiente **${updates.titulo || target.titulo}**.`,
+      mutated: true
+    };
+  }
+
+  if (name === 'eliminar_pendiente') {
+    const target = (snapshot.pendientes || []).find((t) => String(t.id) === String(args.pendiente_id));
+    if (!target) {
+      return { reply: 'No encontré ese pendiente para eliminarlo.', mutated: false };
+    }
+    const { error } = await supabase
+      .from('pendientes')
+      .delete()
+      .eq('id', target.id)
+      .eq('user_id', user.id);
+
+    if (error) throw error;
+    return {
+      reply: `Listo, eliminé de tus pendientes: **${target.titulo}**.`,
+      mutated: true
+    };
+  }
+
   return { reply: 'No reconocí esa acción.', mutated: false };
 }
 
@@ -846,7 +969,7 @@ export async function processDinamoMessage({ user, message, reset = false }) {
   if (reset) sessions.delete(user.id);
 
   const entry = sessions.get(user.id) || { history: [], updatedAt: Date.now() };
-  const snapshot = await buildLiveSnapshot();
+  const snapshot = await buildLiveSnapshot(user);
   const systemInstruction = buildSystemInstruction(user, snapshot);
 
   const { text: raw, model } = await callModelCascade({

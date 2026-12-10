@@ -110,7 +110,7 @@ router.post(
 router.post(
   '/dinamo',
   requireAuth,
-  requireRole('direccion_general', 'director_comercial', 'gerente_operaciones', 'asistente_operaciones'),
+  requireRole('direccion_general', 'director_comercial', 'gerente_operaciones', 'asistente_operaciones', 'admin_rrhh'),
   async (req, res) => {
     try {
       if (!checkAiRateLimit()) {
@@ -139,7 +139,7 @@ router.post(
 router.post(
   '/dinamo/reset',
   requireAuth,
-  requireRole('direccion_general', 'director_comercial', 'gerente_operaciones', 'asistente_operaciones'),
+  requireRole('direccion_general', 'director_comercial', 'gerente_operaciones', 'asistente_operaciones', 'admin_rrhh'),
   (req, res) => {
     resetDinamoUserSession(req.user.id);
     res.json({ ok: true });
