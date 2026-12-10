@@ -2,6 +2,7 @@ import { supabase } from '../config/supabase.js';
 import { messaging } from '../config/firebase.js';
 import { toWhatsAppJid } from '../utils/phone.js';
 import { sendWhatsAppMessage, isWhatsAppConnected } from './whatsapp.js';
+import { getSystemConfig } from './systemConfig.js';
 
 function sanitizeDataPayload(data) {
   if (!data || typeof data !== 'object') return undefined;
@@ -163,15 +164,16 @@ export async function notifyProfiles({
   const targets = [...uniqueMap.values()];
   if (targets.length === 0) return;
 
+  const cfg = await getSystemConfig();
   const userIds = targets.map((p) => p.id);
 
   const pushTask =
-    pushTitle && pushBody
+    pushTitle && pushBody && cfg.notificaciones_push_activas !== false
       ? sendPushNotification(pushTitle, pushBody, userIds, data)
       : Promise.resolve();
 
   const waTask = (async () => {
-    if (!waText) return;
+    if (!waText || cfg.notificaciones_wa_activas === false) return;
     if (!isWhatsAppConnected()) {
       console.warn(`[WA NOTIF] Omitido (${targets.length} destinatario/s): WhatsApp no conectado.`);
       return;

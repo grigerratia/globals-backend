@@ -8,6 +8,7 @@ import {
   dispatchDesignerGoalsReport
 } from './designerGoals.js';
 import { destroyCloudinaryItems } from '../routes/media.routes.js';
+import { getSystemConfig } from './systemConfig.js';
 
 const sessions = new Map();
 const SESSION_TTL_MS = 20 * 60 * 1000;
@@ -124,22 +125,24 @@ function findPendienteInSnapshot(pendientes = [], idArg = null, titleArg = null)
   );
 }
 
-function getDinamoCascade() {
-  const preferredGemini = ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-flash-lite-latest'];
-  const extraGemini = env.geminiModels.filter(
-    (id) => !preferredGemini.includes(id) && !/^gemini-2\./i.test(id)
-  );
-  const list = preferredGemini.map((id) => ({ id, provider: 'google' }));
+async function getDinamoRuntime() {
+  const cfg = await getSystemConfig();
+  const timeoutMs = (cfg.ai_timeout_seconds || 10) * 1000;
+  const geminiList = (cfg.gemini_models || []).map((id) => ({ id, provider: 'google' }));
+  const cohereList = env.cohereApiKey
+    ? (cfg.cohere_models || []).map((id) => ({ id, provider: 'cohere' }))
+    : [];
+  const groqList = env.groqApiKey
+    ? (cfg.groq_models || []).map((id) => ({ id, provider: 'groq' }))
+    : [];
 
-  // Cohere justo después de los Gemini principales para respaldo real ante picos 503 de Google
-  if (env.cohereApiKey) {
-    for (const id of env.cohereModels) list.push({ id, provider: 'cohere' });
-  }
-  for (const id of extraGemini) list.push({ id, provider: 'google' });
-  if (env.groqApiKey) {
-    for (const id of env.groqModels) list.push({ id, provider: 'groq' });
-  }
-  return list;
+  // Intercalar los 2 primeros Gemini (menor demanda), luego Cohere (respaldo independiente) y el resto de Gemini/Groq
+  const primaryGemini = geminiList.slice(0, 2);
+  const secondaryGemini = geminiList.slice(2);
+  return {
+    timeoutMs,
+    cascade: [...primaryGemini, ...cohereList, ...secondaryGemini, ...groqList]
+  };
 }
 
 async function writeAudit(user, accion, detalles = {}) {
@@ -387,7 +390,7 @@ DATOS EN VIVO:
 }
 
 async function callModelCascade({ systemInstruction, history, userMessage }) {
-  const cascade = getDinamoCascade();
+  const { cascade, timeoutMs } = await getDinamoRuntime();
   if (cascade.length === 0) {
     throw new Error('No hay proveedores de IA configurados en el servidor.');
   }
@@ -413,7 +416,7 @@ async function callModelCascade({ systemInstruction, history, userMessage }) {
               systemInstruction,
               generationConfig: { responseMimeType: 'application/json' }
             },
-            { timeout: MODEL_TIMEOUT_MS }
+            { timeout: timeoutMs }
           );
 
           const geminiHistory = history.map((h) => ({
@@ -422,7 +425,7 @@ async function callModelCascade({ systemInstruction, history, userMessage }) {
           }));
 
           const chat = model.startChat({ history: geminiHistory });
-          const res = await withTimeout(chat.sendMessage(userMessage), MODEL_TIMEOUT_MS, `Timeout ${current.id}`);
+          const res = await withTimeout(chat.sendMessage(userMessage), timeoutMs, `Timeout ${current.id}`);
           console.log(`[DINAMO] OK ${current.id} en ${Date.now() - t0}ms`);
           return { text: res.response.text(), model: current.id };
         }
@@ -436,7 +439,7 @@ async function callModelCascade({ systemInstruction, history, userMessage }) {
 
           const resp = await fetch('https://api.groq.com/openai/v1/chat/completions', {
             method: 'POST',
-            signal: AbortSignal.timeout(MODEL_TIMEOUT_MS),
+            signal: AbortSignal.timeout(timeoutMs),
             headers: {
               Authorization: `Bearer ${env.groqApiKey}`,
               'Content-Type': 'application/json'
@@ -461,7 +464,7 @@ async function callModelCascade({ systemInstruction, history, userMessage }) {
         if (current.provider === 'cohere') {
           const resp = await fetch('https://api.cohere.com/v1/chat', {
             method: 'POST',
-            signal: AbortSignal.timeout(MODEL_TIMEOUT_MS),
+            signal: AbortSignal.timeout(timeoutMs),
             headers: {
               Authorization: `Bearer ${env.cohereApiKey}`,
               'Content-Type': 'application/json'

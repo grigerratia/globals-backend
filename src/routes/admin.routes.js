@@ -3,6 +3,11 @@ import { supabase } from '../config/supabase.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
 import { normalizePhoneVE } from '../utils/phone.js';
 import { notifyRoles } from '../services/notifications.js';
+import {
+  getSystemConfig,
+  updateSystemConfig,
+  testConfiguredAiModels
+} from '../services/systemConfig.js';
 
 const router = Router();
 
@@ -235,5 +240,41 @@ router.delete(
     }
   }
 );
+
+router.get('/system-config', requireAuth, async (req, res) => {
+  if (req.user.rol !== 'master') {
+    return res.status(403).json({ error: 'Solo Masterusuario puede gestionar la configuración del sistema.' });
+  }
+  try {
+    const config = await getSystemConfig({ forceRefresh: true });
+    return res.json({ config });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+router.put('/system-config', requireAuth, async (req, res) => {
+  if (req.user.rol !== 'master') {
+    return res.status(403).json({ error: 'Solo Masterusuario puede modificar la configuración del sistema.' });
+  }
+  try {
+    const config = await updateSystemConfig(req.body || {}, req.user.id);
+    return res.json({ ok: true, config });
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
+});
+
+router.post('/system-config/test-ai', requireAuth, async (req, res) => {
+  if (req.user.rol !== 'master') {
+    return res.status(403).json({ error: 'Solo Masterusuario puede probar los modelos.' });
+  }
+  try {
+    const results = await testConfiguredAiModels(req.body || null);
+    return res.json({ ok: true, results });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
 
 export default router;

@@ -3,6 +3,7 @@ import { generateWithCascade, checkAiRateLimit, safeParseJson } from '../service
 import { sendWhatsAppMessage, botSentMessageIds } from '../services/whatsapp.js';
 import { notifyRoles, getProfilesByRoles } from '../services/notifications.js';
 import { normalizePhoneDigits } from '../utils/phone.js';
+import { getSystemConfig } from '../services/systemConfig.js';
 
 const SYSTEM_PROMPT = `Eres el asistente virtual de atención al cliente de Global's Comunicación Total (publicidad exterior e interior: vallas, corpóreos normales e iluminados, stands, señalética, letreros, diseño de logos, identidad visual, rotulación de vehículos, impresión en gran formato e impresión 3D para acabados).
 Horario de atención: lunes a viernes de 8:30 a.m. a 6:00 p.m.
@@ -469,6 +470,9 @@ export async function handleIncomingWhatsAppMessage(m) {
   try {
     // Ignorar sincronización histórica al reconectar; procesar únicamente mensajes nuevos en vivo
     if (m?.type && m.type !== 'notify') return;
+
+    const cfg = await getSystemConfig();
+    if (cfg.whatsapp_bot_activo === false) return;
 
     const messages = m?.messages || [];
     const nowSec = Math.floor(Date.now() / 1000);

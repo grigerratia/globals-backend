@@ -1,5 +1,6 @@
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import { env } from '../config/env.js';
+import { getSystemConfig } from './systemConfig.js';
 
 const globalAiRequests = [];
 const MAX_RPM = 12;
@@ -23,17 +24,20 @@ function withTimeout(promise, ms, label = 'Timeout del modelo') {
   return Promise.race([promise, timeoutPromise]).finally(() => clearTimeout(timer));
 }
 
-function getModelCascade() {
-  const preferredGemini = ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-flash-lite-latest'];
-  const extraGemini = env.geminiModels.filter(
-    (id) => !preferredGemini.includes(id) && !/^gemini-2\./i.test(id)
-  );
-  return [
-    ...preferredGemini.map((id) => ({ id, provider: 'google' })),
-    ...(env.cohereApiKey ? env.cohereModels.map((id) => ({ id, provider: 'cohere' })) : []),
-    ...extraGemini.map((id) => ({ id, provider: 'google' })),
-    ...(env.groqApiKey ? env.groqModels.map((id) => ({ id, provider: 'groq' })) : [])
-  ];
+async function getModelCascade() {
+  const cfg = await getSystemConfig();
+  const geminiList = (cfg.gemini_models || []).map((id) => ({ id, provider: 'google' }));
+  const cohereList = env.cohereApiKey
+    ? (cfg.cohere_models || []).map((id) => ({ id, provider: 'cohere' }))
+    : [];
+  const groqList = env.groqApiKey
+    ? (cfg.groq_models || []).map((id) => ({ id, provider: 'groq' }))
+    : [];
+
+  return {
+    timeoutMs: (cfg.ai_timeout_seconds || 10) * 1000,
+    cascade: [...geminiList.slice(0, 2), ...cohereList, ...geminiList.slice(2), ...groqList]
+  };
 }
 
 export async function generateWithCascade({
@@ -41,10 +45,12 @@ export async function generateWithCascade({
   prompt,
   history = [],
   jsonMode = false,
-  timeoutMs = DEFAULT_MODEL_TIMEOUT_MS,
+  timeoutMs = null,
   maxTokens = null
 }) {
-  const cascade = getModelCascade();
+  const runtime = await getModelCascade();
+  const cascade = runtime.cascade;
+  const effectiveTimeoutMs = timeoutMs || runtime.timeoutMs || DEFAULT_MODEL_TIMEOUT_MS;
   if (cascade.length === 0) {
     throw new Error('No hay modelos ni claves de IA configuradas en el servidor.');
   }
@@ -77,7 +83,7 @@ export async function generateWithCascade({
             const chat = model.startChat({ history });
             const result = await withTimeout(
               chat.sendMessage(prompt),
-              timeoutMs,
+              effectiveTimeoutMs,
               `Gemini ${currentModel.id} timeout`
             );
             const updatedHistory = await chat.getHistory();
@@ -89,7 +95,7 @@ export async function generateWithCascade({
           } else {
             const result = await withTimeout(
               model.generateContent(prompt),
-              timeoutMs,
+              effectiveTimeoutMs,
               `Gemini ${currentModel.id} timeout`
             );
             const text = result.response.text();
@@ -107,7 +113,7 @@ export async function generateWithCascade({
         if (currentModel.provider === 'cohere') {
           const response = await fetch('https://api.cohere.com/v1/chat', {
             method: 'POST',
-            signal: AbortSignal.timeout(timeoutMs),
+            signal: AbortSignal.timeout(effectiveTimeoutMs),
             headers: {
               Authorization: `Bearer ${env.cohereApiKey}`,
               'Content-Type': 'application/json'
@@ -160,7 +166,7 @@ export async function generateWithCascade({
           messages.push({ role: 'user', content: prompt });
 
           const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), timeoutMs);
+          const timer = setTimeout(() => controller.abort(), effectiveTimeoutMs);
 
           let response;
           try {

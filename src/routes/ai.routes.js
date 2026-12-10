@@ -3,6 +3,7 @@ import { env } from '../config/env.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
 import { generateWithCascade, checkAiRateLimit, safeParseJson } from '../services/ai.js';
 import { processDinamoMessage, resetDinamoUserSession } from '../services/dinamo.js';
+import { getSystemConfig } from '../services/systemConfig.js';
 
 const router = Router();
 
@@ -148,6 +149,9 @@ router.post(
 
 router.post('/tts', requireAuth, async (req, res) => {
   try {
+    if (!checkAiRateLimit()) {
+      return res.status(429).json({ error: 'Límite temporal de audio alcanzado.' });
+    }
     const { input } = req.body;
     if (!input || !String(input).trim()) {
       return res.status(400).json({ error: 'Texto vacío.' });
@@ -156,7 +160,9 @@ router.post('/tts', requireAuth, async (req, res) => {
       return res.status(500).json({ error: 'Falta GEMINI_API_KEY en el servidor.' });
     }
 
-    const ttsModel = process.env.GEMINI_TTS_MODEL || 'gemini-3.8-flash-lite-tts';
+    const cfg = await getSystemConfig();
+    const ttsModel = cfg.gemini_tts_model || 'gemini-3.8-flash-lite-tts';
+    const ttsVoice = cfg.gemini_tts_voice || 'Puck';
     const reqBody = {
       contents: [{ parts: [{ text: String(input) }] }],
       generationConfig: {
@@ -164,7 +170,7 @@ router.post('/tts', requireAuth, async (req, res) => {
         responseModalities: ['AUDIO'],
         speechConfig: {
           voiceConfig: {
-            prebuiltVoiceConfig: { voiceName: 'Puck' }
+            prebuiltVoiceConfig: { voiceName: ttsVoice }
           }
         }
       }
@@ -176,6 +182,7 @@ router.post('/tts', requireAuth, async (req, res) => {
         const url = `https://generativelanguage.googleapis.com/v1beta/models/${ttsModel}:generateContent?key=${apiKey}`;
         const response = await fetch(url, {
           method: 'POST',
+          signal: AbortSignal.timeout(9000),
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(reqBody)
         });
@@ -207,11 +214,15 @@ router.post('/tts', requireAuth, async (req, res) => {
 
 router.post('/transcribe', requireAuth, async (req, res) => {
   try {
+    if (!checkAiRateLimit()) {
+      return res.status(429).json({ error: 'Límite temporal de transcripción alcanzado.' });
+    }
     const { audioBase64, mimeType = 'audio/webm' } = req.body;
     if (!audioBase64) {
       return res.status(400).json({ error: 'audioBase64 es obligatorio.' });
     }
 
+    const cfg = await getSystemConfig();
     const audioBuffer = Buffer.from(audioBase64, 'base64');
 
     if (env.groqApiKey) {
@@ -219,11 +230,12 @@ router.post('/transcribe', requireAuth, async (req, res) => {
         const ext = mimeType.includes('mp4') ? 'm4a' : mimeType.includes('ogg') ? 'ogg' : 'webm';
         const formData = new FormData();
         formData.append('file', new Blob([audioBuffer], { type: mimeType }), `audio.${ext}`);
-        formData.append('model', 'whisper-large-v3-turbo');
+        formData.append('model', cfg.groq_whisper_model || 'whisper-large-v3-turbo');
         formData.append('language', 'es');
 
         const groqRes = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
           method: 'POST',
+          signal: AbortSignal.timeout(12000),
           headers: { Authorization: `Bearer ${env.groqApiKey}` },
           body: formData
         });
@@ -239,12 +251,13 @@ router.post('/transcribe', requireAuth, async (req, res) => {
       }
     }
 
-    const transcribeModel = process.env.GEMINI_TRANSCRIBE_MODEL || 'gemini-3.5-transcribe';
+    const transcribeModel = cfg.gemini_transcribe_model || 'gemini-3.5-transcribe';
     for (const apiKey of env.geminiKeys) {
       try {
         const url = `https://generativelanguage.googleapis.com/v1beta/models/${transcribeModel}:generateContent?key=${apiKey}`;
         const gemRes = await fetch(url, {
           method: 'POST',
+          signal: AbortSignal.timeout(12000),
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             contents: [{
