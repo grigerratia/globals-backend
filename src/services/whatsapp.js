@@ -6,7 +6,9 @@ import {
   DisconnectReason,
   initAuthCreds,
   BufferJSON,
-  proto
+  proto,
+  fetchLatestBaileysVersion,
+  Browsers
 } from '@whiskeysockets/baileys';
 import { supabase } from '../config/supabase.js';
 
@@ -18,6 +20,9 @@ const IS_RENDER = Boolean(process.env.RENDER || process.env.RENDER_INSTANCE_ID);
 let clientSocket = null;
 let waState = IS_WA_DISABLED ? 'DISABLED' : 'DISCONNECTED';
 let latestQrDataUrl = null;
+let lastErrorMsg = null;
+let lastStatusCode = null;
+let currentWaVersion = null;
 let isReconnecting = false;
 let isShuttingDown = false;
 let manualDisconnected = false;
@@ -44,7 +49,10 @@ export function getWhatsAppStatus() {
     qr: latestQrDataUrl,
     manualDisconnected,
     disabled: IS_WA_DISABLED,
-    connectedPhone: clientSocket?.user?.id ? clientSocket.user.id.split(':')[0] : null
+    connectedPhone: clientSocket?.user?.id ? clientSocket.user.id.split(':')[0] : null,
+    lastError: lastErrorMsg,
+    lastStatusCode,
+    waVersion: currentWaVersion
   };
 }
 
@@ -267,6 +275,18 @@ function scheduleReconnect(delayMs) {
   }, delayMs);
 }
 
+function disposeSocket(sock) {
+  if (!sock) return;
+  try {
+    sock.ev.removeAllListeners('connection.update');
+    sock.ev.removeAllListeners('creds.update');
+    sock.ev.removeAllListeners('messages.upsert');
+  } catch {}
+  try {
+    sock.end?.(undefined);
+  } catch {}
+}
+
 export async function disconnectWhatsApp({ clearSession = true } = {}) {
   console.log('[WHATSAPP] Desconexión manual solicitada...');
   manualDisconnected = true;
@@ -276,6 +296,8 @@ export async function disconnectWhatsApp({ clearSession = true } = {}) {
   }
   waState = 'DISCONNECTED';
   latestQrDataUrl = null;
+  lastErrorMsg = null;
+  lastStatusCode = null;
   verifiedJidCache.clear();
 
   while (waMessageQueue.length > 0) {
@@ -297,9 +319,7 @@ export async function disconnectWhatsApp({ clearSession = true } = {}) {
     } catch (err) {
       console.warn('[WHATSAPP] Logout directo omitido:', err.message);
     }
-    try {
-      sock.end?.(undefined);
-    } catch {}
+    disposeSocket(sock);
   }
 
   await pendingDbWrites;
@@ -316,20 +336,42 @@ export async function disconnectWhatsApp({ clearSession = true } = {}) {
   return getWhatsAppStatus();
 }
 
-export async function reconnectWhatsApp() {
+export async function reconnectWhatsApp({ clearSession = false } = {}) {
   if (IS_WA_DISABLED) {
     console.log('[WHATSAPP] Deshabilitado en este entorno (DISABLE_WHATSAPP=true).');
     return getWhatsAppStatus();
   }
-  console.log('[WHATSAPP] Reconexión manual solicitada...');
+  console.log(`[WHATSAPP] Reconexión manual solicitada (clearSession=${clearSession})...`);
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+
+  const prevSock = clientSocket;
+  clientSocket = null;
+  disposeSocket(prevSock);
+
   manualDisconnected = false;
   isShuttingDown = false;
   isReconnecting = false;
   conflictRetries = 0;
   latestQrDataUrl = null;
+  lastErrorMsg = null;
+  lastStatusCode = null;
   waState = 'CONNECTING';
+
+  await pendingDbWrites;
+  if (clearSession) {
+    const { error } = await supabase.from('whatsapp_auth').delete().neq('id', LEASE_ROW_ID);
+    if (error) {
+      console.error('[WHATSAPP] Error limpiando sesión previa:', error.message);
+    } else {
+      console.log('[WHATSAPP] Sesión previa limpiada para generar QR nuevo.');
+    }
+  }
+
   await claimInstanceLease();
-  connectToWhatsApp(savedMessageHandler);
+  connectToWhatsApp(savedMessageHandler, { skipStartupDelay: true });
   return getWhatsAppStatus();
 }
 
@@ -350,7 +392,7 @@ export async function closeWhatsAppGracefully() {
   }
 }
 
-export async function connectToWhatsApp(onMessage) {
+export async function connectToWhatsApp(onMessage, { skipStartupDelay = false } = {}) {
   if (typeof onMessage === 'function') savedMessageHandler = onMessage;
   if (IS_WA_DISABLED) {
     waState = 'DISABLED';
@@ -364,8 +406,8 @@ export async function connectToWhatsApp(onMessage) {
   try {
     await claimInstanceLease();
 
-    // En Render dar un breve respiro en el arranque para que un contenedor anterior termine de cerrar
-    if (IS_RENDER && !clientSocket && conflictRetries === 0) {
+    // En Render dar un breve respiro en el arranque automático para que un contenedor anterior termine de cerrar
+    if (!skipStartupDelay && IS_RENDER && !clientSocket && conflictRetries === 0) {
       await new Promise((r) => setTimeout(r, 4000));
       if (isShuttingDown || manualDisconnected) {
         isReconnecting = false;
@@ -373,9 +415,30 @@ export async function connectToWhatsApp(onMessage) {
       }
     }
 
+    let version;
+    try {
+      const latest = await Promise.race([
+        fetchLatestBaileysVersion(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Timeout consultando versión WA')), 8000))
+      ]);
+      version = latest.version;
+      currentWaVersion = version.join('.');
+      console.log(`[WHATSAPP] Usando versión WA Web: ${currentWaVersion} (isLatest=${latest.isLatest})`);
+    } catch (vErr) {
+      console.warn('[WHATSAPP] No se pudo obtener última versión WA, usando fallback:', vErr.message);
+      version = [2, 3000, 1058029178];
+      currentWaVersion = version.join('.');
+    }
+
     const { state, saveCreds } = await useSupabaseAuthState('whatsapp_auth');
 
+    const prevSock = clientSocket;
+    clientSocket = null;
+    disposeSocket(prevSock);
+
     const sock = makeWASocket({
+      version,
+      browser: Browsers.ubuntu('Chrome'),
       auth: state,
       printQRInTerminal: false,
       logger: pino({ level: 'silent' }),
@@ -388,23 +451,30 @@ export async function connectToWhatsApp(onMessage) {
     clientSocket = sock;
     isReconnecting = false;
 
-    sock.ev.on('creds.update', saveCreds);
+    sock.ev.on('creds.update', () => {
+      if (sock !== clientSocket) return;
+      saveCreds();
+    });
 
     sock.ev.on('messages.upsert', async (event) => {
-      if (manualDisconnected) return;
+      if (sock !== clientSocket || manualDisconnected) return;
       if (typeof savedMessageHandler === 'function') {
         await savedMessageHandler(event);
       }
     });
 
     sock.ev.on('connection.update', async (update) => {
+      if (sock !== clientSocket) return;
       const { connection, lastDisconnect, qr } = update;
       if (manualDisconnected || isShuttingDown) return;
 
       if (qr) {
         waState = 'QR_READY';
+        lastErrorMsg = null;
+        lastStatusCode = null;
         try {
-          latestQrDataUrl = await qrcodeData.toDataURL(qr);
+          latestQrDataUrl = await qrcodeData.toDataURL(qr, { width: 300, margin: 2 });
+          console.log('[WHATSAPP] Nuevo código QR generado y listo para escanear.');
         } catch (err) {
           console.error('[WHATSAPP] Error generando QR:', err.message);
         }
@@ -414,7 +484,11 @@ export async function connectToWhatsApp(onMessage) {
         waState = 'DISCONNECTED';
         if (isShuttingDown || manualDisconnected) return;
 
-        const statusCode = lastDisconnect?.error?.output?.statusCode;
+        const statusCode = lastDisconnect?.error?.output?.statusCode || null;
+        const errMsg = lastDisconnect?.error?.message || null;
+        lastStatusCode = statusCode;
+        lastErrorMsg = errMsg;
+
         const stillOwner = await isCurrentLeaseOwner();
 
         if (!stillOwner) {
@@ -434,26 +508,33 @@ export async function connectToWhatsApp(onMessage) {
           return;
         }
 
-        const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
-        console.log('[WHATSAPP] Conexión cerrada. Reconectar:', shouldReconnect, 'Código:', statusCode);
+        const isAuthInvalid =
+          statusCode === DisconnectReason.loggedOut ||
+          statusCode === DisconnectReason.badSession ||
+          statusCode === 405;
+        console.log('[WHATSAPP] Conexión cerrada. Código:', statusCode, 'Motivo:', errMsg || 'desconocido');
 
-        if (shouldReconnect) {
+        if (!isAuthInvalid) {
           scheduleReconnect(4000);
         } else {
-          console.log('[WHATSAPP] Sesión cerrada por teléfono (401 loggedOut). Limpiando credenciales para nuevo QR...');
+          console.log(`[WHATSAPP] Sesión inválida/cerrada (${statusCode}). Limpiando credenciales para generar nuevo QR...`);
           latestQrDataUrl = null;
           await supabase.from('whatsapp_auth').delete().neq('id', LEASE_ROW_ID);
-          scheduleReconnect(4000);
+          scheduleReconnect(3000);
         }
       } else if (connection === 'open') {
         console.log(`[WHATSAPP] Conectado y listo (instancia ${INSTANCE_ID}).`);
         waState = 'CONNECTED';
         latestQrDataUrl = null;
+        lastErrorMsg = null;
+        lastStatusCode = null;
         conflictRetries = 0;
       }
     });
   } catch (err) {
     isReconnecting = false;
+    waState = 'DISCONNECTED';
+    lastErrorMsg = err.message;
     console.error('[WHATSAPP] Error al iniciar conexión:', err.message);
     if (!isShuttingDown && !manualDisconnected) {
       scheduleReconnect(6000);

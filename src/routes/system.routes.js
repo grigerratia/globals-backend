@@ -47,11 +47,11 @@ router.get(
   }
 );
 
-// Desconectar WhatsApp: solo Gerente Comercial y Gerente de Operaciones (Master siempre pasa)
+// Desconectar WhatsApp: Dirección General, Gerente Comercial y Gerente de Operaciones (Master siempre pasa)
 router.post(
   '/api/whatsapp/disconnect',
   requireAuth,
-  requireRole('director_comercial', 'gerente_operaciones'),
+  requireRole('direccion_general', 'director_comercial', 'gerente_operaciones'),
   async (_req, res) => {
     try {
       const status = await disconnectWhatsApp({ clearSession: true });
@@ -62,14 +62,15 @@ router.post(
   }
 );
 
-// Reconectar / Generar nuevo QR: solo Gerente Comercial y Gerente de Operaciones (Master siempre pasa)
+// Reconectar / Generar nuevo QR: Dirección General, Gerente Comercial y Gerente de Operaciones (Master siempre pasa)
 router.post(
   '/api/whatsapp/connect',
   requireAuth,
-  requireRole('director_comercial', 'gerente_operaciones'),
-  async (_req, res) => {
+  requireRole('direccion_general', 'director_comercial', 'gerente_operaciones'),
+  async (req, res) => {
     try {
-      const status = await reconnectWhatsApp();
+      const clearSession = Boolean(req.body?.clearSession);
+      const status = await reconnectWhatsApp({ clearSession });
       res.json({ ok: true, ...status });
     } catch (err) {
       res.status(500).json({ error: err.message });
