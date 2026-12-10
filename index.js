@@ -5,6 +5,7 @@ import { supabase } from './src/config/supabase.js';
 import systemRoutes from './src/routes/system.routes.js';
 import adminRoutes from './src/routes/admin.routes.js';
 import aiRoutes from './src/routes/ai.routes.js';
+import mediaRoutes from './src/routes/media.routes.js';
 import { connectToWhatsApp, closeWhatsAppGracefully, registerWhatsAppHandler } from './src/services/whatsapp.js';
 import { handleIncomingWhatsAppMessage } from './src/bot/whatsappBot.js';
 import { startRealtimeListeners } from './src/realtime/listeners.js';
@@ -36,6 +37,7 @@ app.use(express.json({ limit: '15mb' }));
 app.use('/', systemRoutes);
 app.use('/api/admin', adminRoutes);
 app.use('/api/ai', aiRoutes);
+app.use('/api/media', mediaRoutes);
 
 app.use((err, _req, res, _next) => {
   if (err.message?.startsWith('Origen bloqueado por CORS')) {

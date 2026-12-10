@@ -40,5 +40,8 @@ export const env = {
   groqModels: parseList(process.env.GROQ_MODELS, [
     'llama-3.1-8b-instant',
     'llama-3.3-70b-versatile'
-  ])
+  ]),
+  cloudinaryCloudName: process.env.CLOUDINARY_CLOUD_NAME || '',
+  cloudinaryApiKey: process.env.CLOUDINARY_API_KEY || '',
+  cloudinaryApiSecret: process.env.CLOUDINARY_API_SECRET || ''
 };
