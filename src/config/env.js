@@ -32,14 +32,19 @@ export const env = {
   groqApiKey: process.env.GROQ_API_KEY || '',
   cohereApiKey: process.env.COHERE_API_KEY || '',
   geminiModels: parseList(process.env.GEMINI_MODELS, [
-    'gemini-3.8-flash',
-    'gemini-4-hydrogen',
     'gemini-3.5-flash-lite',
-    'gemini-3.6-flash'
+    'gemini-3.5-flash',
+    'gemini-flash-lite-latest',
+    'gemini-3.8-flash'
   ]),
   groqModels: parseList(process.env.GROQ_MODELS, [
     'llama-3.1-8b-instant',
     'llama-3.3-70b-versatile'
+  ]),
+  cohereModels: parseList(process.env.COHERE_MODELS, [
+    'command-a-03-2025',
+    'command-r-08-2024',
+    'command-r7b-12-2024'
   ]),
   cloudinaryCloudName: process.env.CLOUDINARY_CLOUD_NAME || '',
   cloudinaryApiKey: process.env.CLOUDINARY_API_KEY || '',

@@ -3,7 +3,7 @@ import { env } from '../config/env.js';
 
 const globalAiRequests = [];
 const MAX_RPM = 12;
-const DEFAULT_MODEL_TIMEOUT_MS = 9000;
+const DEFAULT_MODEL_TIMEOUT_MS = 12000;
 
 export function checkAiRateLimit() {
   const now = Date.now();
@@ -24,8 +24,14 @@ function withTimeout(promise, ms, label = 'Timeout del modelo') {
 }
 
 function getModelCascade() {
+  const preferredGemini = ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-flash-lite-latest'];
+  const extraGemini = env.geminiModels.filter(
+    (id) => !preferredGemini.includes(id) && !/^gemini-2\./i.test(id)
+  );
   return [
-    ...env.geminiModels.map((id) => ({ id, provider: 'google' })),
+    ...preferredGemini.map((id) => ({ id, provider: 'google' })),
+    ...(env.cohereApiKey ? env.cohereModels.map((id) => ({ id, provider: 'cohere' })) : []),
+    ...extraGemini.map((id) => ({ id, provider: 'google' })),
     ...(env.groqApiKey ? env.groqModels.map((id) => ({ id, provider: 'groq' })) : [])
   ];
 }
@@ -96,6 +102,43 @@ export async function generateWithCascade({
               ]
             };
           }
+        }
+
+        if (currentModel.provider === 'cohere') {
+          const response = await fetch('https://api.cohere.com/v1/chat', {
+            method: 'POST',
+            signal: AbortSignal.timeout(timeoutMs),
+            headers: {
+              Authorization: `Bearer ${env.cohereApiKey}`,
+              'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({
+              model: currentModel.id,
+              preamble: systemInstruction
+                ? (jsonMode ? `${systemInstruction}\n\nDEBES RESPONDER ÚNICAMENTE CON UN JSON VÁLIDO.` : systemInstruction)
+                : undefined,
+              message: prompt,
+              chat_history: history.map((h) => ({
+                role: h.role === 'model' ? 'CHATBOT' : 'USER',
+                message: h.parts?.[0]?.text || ''
+              }))
+            })
+          });
+
+          if (!response.ok) {
+            const errBody = await response.json().catch(() => ({}));
+            throw new Error(errBody.message || `Cohere HTTP ${response.status}`);
+          }
+
+          const data = await response.json();
+          const text = data.text || '';
+          const updatedHistory = [
+            ...history,
+            { role: 'user', parts: [{ text: prompt }] },
+            { role: 'model', parts: [{ text }] }
+          ];
+
+          return { text, model: currentModel.id, history: updatedHistory };
         }
 
         if (currentModel.provider === 'groq') {
@@ -178,7 +221,16 @@ export async function generateWithCascade({
 export function safeParseJson(raw, fallback = null) {
   try {
     const cleaned = String(raw).replace(/```json|```/gi, '').trim();
-    return JSON.parse(cleaned);
+    try {
+      return JSON.parse(cleaned);
+    } catch {
+      const start = cleaned.indexOf('{');
+      const end = cleaned.lastIndexOf('}');
+      if (start !== -1 && end > start) {
+        return JSON.parse(cleaned.slice(start, end + 1));
+      }
+      throw new Error('JSON no encontrado');
+    }
   } catch (err) {
     console.error('[AI] Error parseando JSON:', err.message);
     return fallback;

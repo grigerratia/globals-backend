@@ -12,7 +12,7 @@ import { destroyCloudinaryItems } from '../routes/media.routes.js';
 const sessions = new Map();
 const SESSION_TTL_MS = 20 * 60 * 1000;
 const MAX_HISTORY = 10;
-const MODEL_TIMEOUT_MS = 8000;
+const MODEL_TIMEOUT_MS = 12000;
 
 setInterval(() => {
   const now = Date.now();
@@ -125,15 +125,19 @@ function findPendienteInSnapshot(pendientes = [], idArg = null, titleArg = null)
 }
 
 function getDinamoCascade() {
-  const orderedGemini = [...new Set(['gemini-3.5-flash-lite', ...env.geminiModels])];
-  const list = orderedGemini.map((id) => ({ id, provider: 'google' }));
+  const preferredGemini = ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-flash-lite-latest'];
+  const extraGemini = env.geminiModels.filter(
+    (id) => !preferredGemini.includes(id) && !/^gemini-2\./i.test(id)
+  );
+  const list = preferredGemini.map((id) => ({ id, provider: 'google' }));
 
+  // Cohere justo después de los Gemini principales para respaldo real ante picos 503 de Google
+  if (env.cohereApiKey) {
+    for (const id of env.cohereModels) list.push({ id, provider: 'cohere' });
+  }
+  for (const id of extraGemini) list.push({ id, provider: 'google' });
   if (env.groqApiKey) {
     for (const id of env.groqModels) list.push({ id, provider: 'groq' });
-  }
-  if (env.cohereApiKey) {
-    list.push({ id: 'command-r-plus', provider: 'cohere' });
-    list.push({ id: 'command-r', provider: 'cohere' });
   }
   return list;
 }
@@ -342,9 +346,10 @@ Usuario: ${user.nombre || user.email} (${user.cargo || user.rol}). Hoy: ${hoy} (
 
 REGLAS:
 - Responde en español, breve y natural para voz (2-3 frases máximo salvo listados).
-- Devuelve ÚNICAMENTE un JSON válido con esta estructura:
-  { "reply": "Texto de respuesta", "tools": [] }
-- Si el usuario ordena una o VARIAS acciones, agrega UN objeto en el arreglo "tools" por cada acción a ejecutar.
+- Devuelve ÚNICAMENTE un JSON válido con esta estructura exacta:
+  { "reply": "Texto de respuesta", "tools": [{ "name": "nombre_herramienta", "args": { ... } }] }
+  (Si no hay acciones que ejecutar, envía "tools": []).
+- Si el usuario ordena una o VARIAS acciones, agrega UN objeto { "name": "...", "args": { ... } } en el arreglo "tools" por cada acción a ejecutar.
 - Si preguntan qué diseñador está más libre o con menos carga, usa "carga_total" del arreglo Diseñadores.
 - En Pendientes: solo quien creó la tarea (es_creador: true) puede editarla o eliminarla; si se la asignaron a este usuario (es_creador: false), solo puede marcarla como completada.
 
@@ -1162,6 +1167,27 @@ async function executeTool(tool, user, snapshot) {
   return { reply: 'No reconocí esa acción.', mutated: false };
 }
 
+function normalizeToolCall(rawTool) {
+  if (!rawTool || typeof rawTool !== 'object') return null;
+  if (rawTool.name) {
+    return {
+      name: String(rawTool.name).trim(),
+      args: rawTool.args || rawTool.arguments || rawTool.params || {}
+    };
+  }
+  if (rawTool.tool && typeof rawTool.tool === 'string') {
+    return {
+      name: rawTool.tool.trim(),
+      args: rawTool.args || rawTool.arguments || rawTool.params || {}
+    };
+  }
+  const keys = Object.keys(rawTool);
+  if (keys.length === 1 && rawTool[keys[0]] && typeof rawTool[keys[0]] === 'object') {
+    return { name: keys[0].trim(), args: rawTool[keys[0]] };
+  }
+  return null;
+}
+
 export async function processDinamoMessage({ user, message, reset = false }) {
   console.log(`[DINAMO] Nueva orden de ${user.nombre || user.email}: "${message}"`);
   if (reset) sessions.delete(user.id);
@@ -1180,9 +1206,10 @@ export async function processDinamoMessage({ user, message, reset = false }) {
 
   let toolList = [];
   if (Array.isArray(parsed?.tools)) {
-    toolList = parsed.tools.filter((t) => t && t.name);
-  } else if (parsed?.tool?.name) {
-    toolList = [parsed.tool];
+    toolList = parsed.tools.map(normalizeToolCall).filter(Boolean);
+  } else if (parsed?.tool) {
+    const single = normalizeToolCall(parsed.tool);
+    if (single) toolList = [single];
   }
 
   let finalReply = parsed?.reply || '';
