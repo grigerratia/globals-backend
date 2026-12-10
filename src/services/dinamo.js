@@ -7,6 +7,7 @@ import {
   updateDesignerGoalsConfig,
   dispatchDesignerGoalsReport
 } from './designerGoals.js';
+import { destroyCloudinaryItems } from '../routes/media.routes.js';
 
 const sessions = new Map();
 const SESSION_TTL_MS = 20 * 60 * 1000;
@@ -32,12 +33,37 @@ function withTimeout(promise, ms, label = 'Timeout') {
   return Promise.race([promise, timeoutPromise]).finally(() => clearTimeout(timer));
 }
 
+function normalizeMatch(value) {
+  return String(value || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+}
+
+function getCaracasDateString(offsetDays = 0) {
+  const baseMs = Date.now() + offsetDays * 86400000;
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Caracas',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).format(new Date(baseMs));
+}
+
 function parseCaracasDeadline(value, fallbackDays = null) {
   if (value === 'null' || value === '') return null;
   if (typeof value === 'string' && value.trim()) {
     const clean = value.trim();
+    const norm = normalizeMatch(clean);
+    if (norm === 'hoy') {
+      return new Date(`${getCaracasDateString(0)}T18:00:00-04:00`).toISOString();
+    }
+    if (norm === 'manana') {
+      return new Date(`${getCaracasDateString(1)}T18:00:00-04:00`).toISOString();
+    }
     if (/^\d{4}-\d{2}-\d{2}$/.test(clean)) {
-      return new Date(`${clean}T17:00:00-04:00`).toISOString();
+      return new Date(`${clean}T18:00:00-04:00`).toISOString();
     }
     if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$/.test(clean)) {
       return new Date(`${clean}-04:00`).toISOString();
@@ -48,13 +74,54 @@ function parseCaracasDeadline(value, fallbackDays = null) {
   if (fallbackDays !== null && fallbackDays !== undefined) {
     const days = parseInt(fallbackDays, 10);
     if (!isNaN(days) && days >= 0) {
-      const d = new Date();
-      d.setDate(d.getDate() + days);
-      d.setHours(17, 0, 0, 0);
-      return d.toISOString();
+      return new Date(`${getCaracasDateString(days)}T18:00:00-04:00`).toISOString();
     }
   }
   return null;
+}
+
+function findProfileInSnapshot(profiles = [], idArg = null, nameArg = null) {
+  if (idArg) {
+    const byId = profiles.find((p) => String(p.id) === String(idArg));
+    if (byId) return byId;
+  }
+  const needle = normalizeMatch(nameArg || idArg);
+  if (!needle) return null;
+  return (
+    profiles.find((p) => normalizeMatch(p.nombre) === needle) ||
+    profiles.find((p) => normalizeMatch(p.nombre).includes(needle)) ||
+    profiles.find((p) => normalizeMatch(p.email).includes(needle)) ||
+    null
+  );
+}
+
+function findLevantamientoInSnapshot(levantamientos = [], idArg = null, queryArg = null) {
+  if (idArg) {
+    const byId = levantamientos.find((l) => String(l.id) === String(idArg));
+    if (byId) return byId;
+  }
+  const needle = normalizeMatch(queryArg || idArg);
+  if (!needle) return null;
+  return (
+    levantamientos.find((l) =>
+      normalizeMatch(`${l.cliente_empresa || ''} ${l.tipo_trabajo || ''}`).includes(needle)
+    ) || null
+  );
+}
+
+function findPendienteInSnapshot(pendientes = [], idArg = null, titleArg = null) {
+  if (idArg) {
+    const byId = pendientes.find((t) => String(t.id) === String(idArg));
+    if (byId) return byId;
+  }
+  const needle = normalizeMatch(titleArg || idArg);
+  if (!needle) return null;
+  return (
+    pendientes.find((t) => normalizeMatch(t.titulo) === needle) ||
+    pendientes.find((t) => normalizeMatch(t.titulo).includes(needle)) ||
+    pendientes.find((t) => needle.includes(normalizeMatch(t.titulo)) && normalizeMatch(t.titulo).length >= 4) ||
+    null
+  );
 }
 
 function getDinamoCascade() {
@@ -117,7 +184,7 @@ async function buildLiveSnapshot(user) {
     user?.id
       ? supabase
           .from('pendientes')
-          .select('id, user_id, responsable_id, responsable_nombre, titulo, descripcion, fecha_limite, levantamiento_id, levantamiento_label, completado')
+          .select('id, user_id, responsable_id, responsable_nombre, creado_por_nombre, titulo, descripcion, fecha_limite, levantamiento_id, levantamiento_label, imagenes, completado')
           .or(`user_id.eq.${user.id},responsable_id.eq.${user.id}`)
           .order('completado', { ascending: true })
           .order('fecha_limite', { ascending: true, nullsFirst: false })
@@ -226,11 +293,17 @@ async function buildLiveSnapshot(user) {
 
   const pendientes = (pendRes?.error ? [] : pendRes?.data || []).map((t) => ({
     id: t.id,
+    user_id: t.user_id,
+    responsable_id: t.responsable_id || t.user_id,
+    es_creador: String(t.user_id) === String(user?.id),
     titulo: t.titulo,
     descripcion: t.descripcion || '',
     fecha_limite: t.fecha_limite || null,
     responsable_nombre: t.responsable_nombre || '',
+    creado_por_nombre: t.creado_por_nombre || '',
+    levantamiento_id: t.levantamiento_id || null,
     levantamiento_label: t.levantamiento_label || '',
+    imagenes: Array.isArray(t.imagenes) ? t.imagenes : [],
     completado: Boolean(t.completado)
   }));
 
@@ -247,8 +320,25 @@ function buildSystemInstruction(user, snapshot) {
     timeZone: 'America/Caracas'
   });
 
+  const hoyIso = getCaracasDateString(0);
+  const equipoPrompt = (snapshot.profiles || []).map((p) => ({
+    id: p.id,
+    nombre: p.nombre || p.email,
+    cargo: p.cargo || p.rol
+  }));
+  const pendientesPrompt = (snapshot.pendientes || []).map((t) => ({
+    id: t.id,
+    titulo: t.titulo,
+    descripcion: t.descripcion,
+    fecha_limite: t.fecha_limite,
+    responsable_nombre: t.responsable_nombre,
+    levantamiento_label: t.levantamiento_label,
+    es_creador: t.es_creador,
+    completado: t.completado
+  }));
+
   return `Eres Dinamo, el asistente operativo por voz de Global's (publicidad exterior e interior).
-Usuario: ${user.nombre || user.email} (${user.cargo || user.rol}). Hoy: ${hoy}.
+Usuario: ${user.nombre || user.email} (${user.cargo || user.rol}). Hoy: ${hoy} (${hoyIso}).
 
 REGLAS:
 - Responde en español, breve y natural para voz (2-3 frases máximo salvo listados).
@@ -256,6 +346,7 @@ REGLAS:
   { "reply": "Texto de respuesta", "tools": [] }
 - Si el usuario ordena una o VARIAS acciones, agrega UN objeto en el arreglo "tools" por cada acción a ejecutar.
 - Si preguntan qué diseñador está más libre o con menos carga, usa "carga_total" del arreglo Diseñadores.
+- En Pendientes: solo quien creó la tarea (es_creador: true) puede editarla o eliminarla; si se la asignaron a este usuario (es_creador: false), solo puede marcarla como completada.
 
 HERRAMIENTAS:
 1. "mover_proyecto": { "proyecto_id": "uuid", "nuevo_estado": "columna", "motivo": string|null }
@@ -271,17 +362,20 @@ HERRAMIENTAS:
 10. "levantamiento_a_proyecto": { "levantamiento_id": "uuid", "columna_destino": string|null }
 11. "configurar_meta_diseno": { "meta_cantidad": number|null, "periodo_dias": number|null, "activo": boolean|null, "reiniciar_periodo": boolean }
 12. "enviar_reporte_metas": {}
-13. "crear_pendiente": { "titulo": "string", "descripcion": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|null, "dias_limite": number|null, "responsable_id": "uuid"|null, "levantamiento_id": "uuid"|null }
-  - Úsala cuando el usuario pida anotar, guardar o recordar una tarea o pendiente (propio o asignado a alguien del equipo si es admin). Si menciona "hoy" usa la fecha de hoy; si menciona "mañana" usa dias_limite: 1; si menciona un levantamiento, enlaza levantamiento_id.
-14. "completar_pendiente": { "pendiente_id": "uuid", "completado": boolean }
-15. "editar_pendiente": { "pendiente_id": "uuid", "titulo": string|null, "descripcion": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|"null"|null }
-16. "eliminar_pendiente": { "pendiente_id": "uuid" }
+13. "crear_pendiente": { "titulo": "string", "descripcion": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|null, "dias_limite": number|null, "responsable_id": "uuid"|null, "responsable_nombre": string|null, "levantamiento_id": "uuid"|null, "levantamiento_cliente": string|null }
+  - Úsala cuando el usuario pida anotar, guardar, crear o asignar un pendiente o recordatorio. Si dice "hoy" usa dias_limite: 0; si dice "mañana" usa dias_limite: 1; si pide asignarlo a alguien, usa su id del arreglo Equipo en responsable_id (y/o su nombre en responsable_nombre); si menciona un levantamiento, enlaza levantamiento_id.
+14. "completar_pendiente": { "pendiente_id": "uuid"|null, "titulo": string|null, "completado": boolean }
+15. "editar_pendiente": { "pendiente_id": "uuid"|null, "titulo_actual": string|null, "titulo": string|null, "descripcion": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|"null"|null, "dias_limite": number|null, "responsable_id": "uuid"|"self"|null, "responsable_nombre": string|null, "levantamiento_id": "uuid"|"null"|null, "levantamiento_cliente": string|null }
+  - Solo funciona en pendientes con es_creador: true. Usa "null" en fecha_limite o levantamiento_id si el usuario pide quitarlos.
+16. "eliminar_pendiente": { "pendiente_id": "uuid"|null, "titulo": string|null }
+  - Solo funciona en pendientes con es_creador: true.
 
 DATOS EN VIVO:
 - Columnas: ${JSON.stringify(snapshot.columnas)}
+- Equipo (para asignar responsables): ${JSON.stringify(equipoPrompt)}
 - Diseñadores (con carga real): ${JSON.stringify(snapshot.disenadores)}
 - Metas de Diseño: ${JSON.stringify(snapshot.metas_diseno)}
-- Mis Pendientes (${snapshot.pendientes.length}): ${JSON.stringify(snapshot.pendientes)}
+- Mis Pendientes (${pendientesPrompt.length}): ${JSON.stringify(pendientesPrompt)}
 - Levantamientos (${snapshot.levantamientos.length}): ${JSON.stringify(snapshot.levantamientos)}
 - Proyectos (${snapshot.proyectos.length}): ${JSON.stringify(snapshot.proyectos)}
 - Propuestas (${snapshot.propuestas.length}): ${JSON.stringify(snapshot.propuestas)}`;
@@ -870,11 +964,23 @@ async function executeTool(tool, user, snapshot) {
     }
     const fechaLimiteIso = parseCaracasDeadline(args.fecha_limite, args.dias_limite ?? null);
     const isAdminUser = ['master', 'direccion_general', 'director_comercial', 'gerente_operaciones', 'admin_rrhh'].includes(user.rol);
-    const respProfile = isAdminUser && args.responsable_id
-      ? (snapshot.profiles || []).find((p) => String(p.id) === String(args.responsable_id))
-      : null;
-    const levTarget = args.levantamiento_id
-      ? (snapshot.levantamientos || []).find((l) => String(l.id) === String(args.levantamiento_id))
+
+    let respProfile = null;
+    if (isAdminUser && (args.responsable_id || args.responsable_nombre)) {
+      const normResp = normalizeMatch(args.responsable_nombre || args.responsable_id);
+      if (normResp && !['yo', 'mi', 'self', 'propio'].includes(normResp)) {
+        respProfile = findProfileInSnapshot(snapshot.profiles, args.responsable_id, args.responsable_nombre);
+        if (!respProfile) {
+          return {
+            reply: `No encontré a "${args.responsable_nombre || args.responsable_id}" en el equipo activo para asignarle ese pendiente.`,
+            mutated: false
+          };
+        }
+      }
+    }
+
+    const levTarget = (args.levantamiento_id || args.levantamiento_cliente)
+      ? findLevantamientoInSnapshot(snapshot.levantamientos, args.levantamiento_id, args.levantamiento_cliente)
       : null;
 
     const levLabel = levTarget
@@ -892,29 +998,38 @@ async function executeTool(tool, user, snapshot) {
           titulo,
           descripcion: String(args.descripcion || '').trim(),
           fecha_limite: fechaLimiteIso,
-          levantamiento_id: levTarget ? levTarget.id : null,
+          levantamiento_id: levTarget ? String(levTarget.id) : null,
           levantamiento_label: levLabel,
+          imagenes: [],
           completado: false
         }
       ])
-      .select('id, titulo, fecha_limite, responsable_nombre')
+      .select('id, titulo, fecha_limite, responsable_id, responsable_nombre, levantamiento_label')
       .single();
 
     if (error) throw error;
+
+    await writeAudit(user, 'Creó Pendiente (Dinamo)', {
+      pendiente_id: created.id,
+      titulo: created.titulo,
+      responsable: created.responsable_nombre
+    });
+
     const limiteTxt = created.fecha_limite
       ? ` con límite ${new Date(created.fecha_limite).toLocaleDateString('es-VE', { day: '2-digit', month: 'short', timeZone: 'America/Caracas' })}`
       : '';
     const respTxt = respProfile && respProfile.id !== user.id
       ? ` asignado a **${respProfile.nombre}**`
       : '';
+    const levTxt = created.levantamiento_label ? ` vinculado a **${created.levantamiento_label}**` : '';
     return {
-      reply: `Listo, anoté el pendiente: **${created.titulo}**${respTxt}${limiteTxt}.`,
+      reply: `Listo, anoté el pendiente: **${created.titulo}**${respTxt}${levTxt}${limiteTxt}.`,
       mutated: true
     };
   }
 
   if (name === 'completar_pendiente') {
-    const target = (snapshot.pendientes || []).find((t) => String(t.id) === String(args.pendiente_id));
+    const target = findPendienteInSnapshot(snapshot.pendientes, args.pendiente_id, args.titulo);
     if (!target) {
       return { reply: 'No encontré esa tarea en tus pendientes.', mutated: false };
     }
@@ -929,6 +1044,10 @@ async function executeTool(tool, user, snapshot) {
       .eq('id', target.id);
 
     if (error) throw error;
+    await writeAudit(user, done ? 'Completó Pendiente (Dinamo)' : 'Reabrió Pendiente (Dinamo)', {
+      pendiente_id: target.id,
+      titulo: target.titulo
+    });
     return {
       reply: done
         ? `Listo, marqué como completado: **${target.titulo}**.`
@@ -938,44 +1057,104 @@ async function executeTool(tool, user, snapshot) {
   }
 
   if (name === 'editar_pendiente') {
-    const target = (snapshot.pendientes || []).find((t) => String(t.id) === String(args.pendiente_id));
+    const target = findPendienteInSnapshot(snapshot.pendientes, args.pendiente_id, args.titulo_actual || args.titulo);
     if (!target) {
       return { reply: 'No encontré ese pendiente para editarlo.', mutated: false };
     }
+    if (String(target.user_id) !== String(user.id)) {
+      return {
+        reply: `No puedes editar **${target.titulo}** porque te fue asignado por otra persona; solo puedes marcarlo como completado.`,
+        mutated: false
+      };
+    }
+
     const updates = { updated_at: new Date().toISOString() };
-    if (args.titulo) updates.titulo = String(args.titulo).trim();
+    if (args.titulo && String(args.titulo).trim()) updates.titulo = String(args.titulo).trim();
     if (args.descripcion !== undefined && args.descripcion !== null) {
       updates.descripcion = String(args.descripcion).trim();
     }
     if (args.fecha_limite !== undefined && args.fecha_limite !== null) {
       updates.fecha_limite = args.fecha_limite === 'null' ? null : parseCaracasDeadline(args.fecha_limite, null);
+    } else if (args.dias_limite !== undefined && args.dias_limite !== null) {
+      updates.fecha_limite = parseCaracasDeadline(null, args.dias_limite);
+    }
+
+    const isAdminUser = ['master', 'direccion_general', 'director_comercial', 'gerente_operaciones', 'admin_rrhh'].includes(user.rol);
+    if (isAdminUser && (args.responsable_id || args.responsable_nombre)) {
+      const normResp = normalizeMatch(args.responsable_nombre || args.responsable_id);
+      if (['yo', 'mi', 'self', 'propio'].includes(normResp)) {
+        updates.responsable_id = user.id;
+        updates.responsable_nombre = user.nombre || '';
+      } else {
+        const respProfile = findProfileInSnapshot(snapshot.profiles, args.responsable_id, args.responsable_nombre);
+        if (!respProfile) {
+          return {
+            reply: `No encontré a "${args.responsable_nombre || args.responsable_id}" en el equipo activo.`,
+            mutated: false
+          };
+        }
+        updates.responsable_id = respProfile.id;
+        updates.responsable_nombre = respProfile.nombre || respProfile.email || '';
+      }
+    }
+
+    if (args.levantamiento_id === 'null') {
+      updates.levantamiento_id = null;
+      updates.levantamiento_label = '';
+    } else if (args.levantamiento_id || args.levantamiento_cliente) {
+      const levTarget = findLevantamientoInSnapshot(snapshot.levantamientos, args.levantamiento_id, args.levantamiento_cliente);
+      if (levTarget) {
+        updates.levantamiento_id = String(levTarget.id);
+        updates.levantamiento_label = [levTarget.cliente_empresa, levTarget.tipo_trabajo].filter(Boolean).join(' · ');
+      }
     }
 
     const { error } = await supabase
       .from('pendientes')
       .update(updates)
-      .eq('id', target.id);
+      .eq('id', target.id)
+      .eq('user_id', user.id);
 
     if (error) throw error;
+    await writeAudit(user, 'Editó Pendiente (Dinamo)', {
+      pendiente_id: target.id,
+      titulo: updates.titulo || target.titulo
+    });
     return {
-      reply: `Listo, actualicé tu pendiente **${updates.titulo || target.titulo}**.`,
+      reply: `Listo, actualicé el pendiente **${updates.titulo || target.titulo}**.`,
       mutated: true
     };
   }
 
   if (name === 'eliminar_pendiente') {
-    const target = (snapshot.pendientes || []).find((t) => String(t.id) === String(args.pendiente_id));
+    const target = findPendienteInSnapshot(snapshot.pendientes, args.pendiente_id, args.titulo);
     if (!target) {
       return { reply: 'No encontré ese pendiente para eliminarlo.', mutated: false };
     }
+    if (String(target.user_id) !== String(user.id)) {
+      return {
+        reply: `No puedes eliminar **${target.titulo}** porque te fue asignado por otra persona; solo puedes marcarlo como completado.`,
+        mutated: false
+      };
+    }
+
+    if (Array.isArray(target.imagenes) && target.imagenes.length > 0) {
+      await destroyCloudinaryItems(target.imagenes).catch(() => {});
+    }
+
     const { error } = await supabase
       .from('pendientes')
       .delete()
-      .eq('id', target.id);
+      .eq('id', target.id)
+      .eq('user_id', user.id);
 
     if (error) throw error;
+    await writeAudit(user, 'Eliminó Pendiente (Dinamo)', {
+      pendiente_id: target.id,
+      titulo: target.titulo
+    });
     return {
-      reply: `Listo, eliminé de tus pendientes: **${target.titulo}**.`,
+      reply: `Listo, eliminé el pendiente: **${target.titulo}**.`,
       mutated: true
     };
   }

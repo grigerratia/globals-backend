@@ -84,6 +84,37 @@ CREATE POLICY "pendientes_delete_own"
   ON public.pendientes FOR DELETE
   USING (auth.uid() = user_id);
 
+-- Garantiza en BD que el responsable asignado solo pueda marcar/desmarcar completado (no editar otros campos)
+CREATE OR REPLACE FUNCTION public.enforce_pendientes_assignee_update()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  IF auth.uid() IS NOT NULL AND auth.uid() <> OLD.user_id THEN
+    IF NEW.titulo IS DISTINCT FROM OLD.titulo
+      OR NEW.descripcion IS DISTINCT FROM OLD.descripcion
+      OR NEW.fecha_limite IS DISTINCT FROM OLD.fecha_limite
+      OR NEW.responsable_id IS DISTINCT FROM OLD.responsable_id
+      OR NEW.responsable_nombre IS DISTINCT FROM OLD.responsable_nombre
+      OR NEW.creado_por_nombre IS DISTINCT FROM OLD.creado_por_nombre
+      OR NEW.imagenes IS DISTINCT FROM OLD.imagenes
+      OR NEW.levantamiento_id IS DISTINCT FROM OLD.levantamiento_id
+      OR NEW.levantamiento_label IS DISTINCT FROM OLD.levantamiento_label
+      OR NEW.user_id IS DISTINCT FROM OLD.user_id
+    THEN
+      RAISE EXCEPTION 'Solo el creador puede editar este pendiente; el responsable únicamente puede marcarlo como completado.';
+    END IF;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_pendientes_assignee_update ON public.pendientes;
+CREATE TRIGGER trg_pendientes_assignee_update
+  BEFORE UPDATE ON public.pendientes
+  FOR EACH ROW
+  EXECUTE FUNCTION public.enforce_pendientes_assignee_update();
+
 DO $$
 BEGIN
   IF NOT EXISTS (

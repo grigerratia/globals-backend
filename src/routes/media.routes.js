@@ -92,21 +92,9 @@ router.post('/sign-upload', requireAuth, (req, res) => {
   });
 });
 
-router.post('/delete', requireAuth, async (req, res) => {
-  if (!isCloudinaryConfigured()) {
-    return res.status(503).json({
-      error: 'Cloudinary no está configurado en el servidor.'
-    });
-  }
-
-  const rawItems = Array.isArray(req.body?.items)
-    ? req.body.items
-    : req.body?.publicId || req.body?.url
-      ? [req.body]
-      : [];
-
-  if (rawItems.length === 0) {
-    return res.json({ ok: true, results: [] });
+export async function destroyCloudinaryItems(rawItems = []) {
+  if (!isCloudinaryConfigured() || !Array.isArray(rawItems) || rawItems.length === 0) {
+    return [];
   }
 
   const normalized = [];
@@ -116,8 +104,8 @@ router.post('/delete', requireAuth, async (req, res) => {
     let publicId = item?.publicId || item?.public_id || '';
     let resourceType = String(item?.resourceType || item?.resource_type || '').toLowerCase();
 
-    if (!publicId && (item?.url || item?.path)) {
-      const parsed = parseCloudinaryUrl(item.url || item.path);
+    if (!publicId && (typeof item === 'string' || item?.url || item?.path)) {
+      const parsed = parseCloudinaryUrl(typeof item === 'string' ? item : (item.url || item.path));
       if (parsed) {
         publicId = parsed.publicId;
         if (!resourceType) resourceType = parsed.resourceType;
@@ -181,6 +169,27 @@ router.post('/delete', requireAuth, async (req, res) => {
     }
   }
 
+  return results;
+}
+
+router.post('/delete', requireAuth, async (req, res) => {
+  if (!isCloudinaryConfigured()) {
+    return res.status(503).json({
+      error: 'Cloudinary no está configurado en el servidor.'
+    });
+  }
+
+  const rawItems = Array.isArray(req.body?.items)
+    ? req.body.items
+    : req.body?.publicId || req.body?.url
+      ? [req.body]
+      : [];
+
+  if (rawItems.length === 0) {
+    return res.json({ ok: true, results: [] });
+  }
+
+  const results = await destroyCloudinaryItems(rawItems);
   return res.json({ ok: true, results });
 });
 
