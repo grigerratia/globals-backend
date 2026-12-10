@@ -1240,35 +1240,18 @@ export function startRealtimeListeners() {
   warmCaches();
   startDesignerGoalsScheduler();
 
-  subscribeWithRetry('backend-proyectos-updates', (ch) => {
+  // Un solo canal multiplexado para reducir conexiones simultáneas en Supabase Realtime (antes eran 7)
+  subscribeWithRetry('backend-realtime-hub', (ch) => {
     ch.on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'proyectos' }, handleProjectInsert)
       .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'proyectos' }, handleProjectUpdate)
-      .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'proyectos' }, handleProjectDelete);
-  });
-
-  subscribeWithRetry('backend-comentarios-updates', (ch) => {
-    ch.on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'comentarios' }, handleCommentInsert);
-  });
-
-  subscribeWithRetry('backend-profiles-updates', (ch) => {
-    ch.on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'profiles' }, handleProfileInsert);
-  });
-
-  subscribeWithRetry('backend-propuestas-updates', (ch) => {
-    ch.on('postgres_changes', { event: '*', schema: 'public', table: 'propuestas_diseno' }, handlePropuestaChange);
-  });
-
-  subscribeWithRetry('backend-propuesta-versiones-updates', (ch) => {
-    ch.on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'propuesta_versiones' }, handlePropuestaVersionInsert)
-      .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'propuesta_versiones' }, handlePropuestaVersionUpdate);
-  });
-
-  subscribeWithRetry('backend-propuesta-mensajes-updates', (ch) => {
-    ch.on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'propuesta_mensajes' }, handlePropuestaMensajeInsert);
-  });
-
-  subscribeWithRetry('backend-levantamientos-updates', (ch) => {
-    ch.on('postgres_changes', { event: '*', schema: 'public', table: 'levantamientos' }, handleLevantamientoChange)
+      .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'proyectos' }, handleProjectDelete)
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'comentarios' }, handleCommentInsert)
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'profiles' }, handleProfileInsert)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'propuestas_diseno' }, handlePropuestaChange)
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'propuesta_versiones' }, handlePropuestaVersionInsert)
+      .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'propuesta_versiones' }, handlePropuestaVersionUpdate)
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'propuesta_mensajes' }, handlePropuestaMensajeInsert)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'levantamientos' }, handleLevantamientoChange)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'pendientes' }, handlePendienteChange);
   });
 }

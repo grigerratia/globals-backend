@@ -35,7 +35,7 @@ PARA REGISTRAR UN PEDIDO NUEVO NECESITAS ESTOS 4 DATOS REALES (NUNCA inventes ni
 1. Qué trabajo necesita (con medida o idea básica).
 2. Nombre de la empresa o negocio (si es particular, "Particular").
 3. Nombre de la persona de contacto.
-4. Teléfono de contacto (solo si el chat aparece con número oculto).
+4. Teléfono de contacto (OBLIGATORIO pedirlo si el teléfono del chat aparece OCULTO).
 Pide en UN solo mensaje breve únicamente lo que falte.
 
 FORMATO DE RESPUESTA:
@@ -67,16 +67,18 @@ Caso 5 (pregunta por avance o estatus de un proyecto existente):
 Caso 6 (el cliente agrega un detalle adicional sobre un pedido que ACABA de registrar en esta misma conversación):
 { "tipo": "agregar_detalle", "detalle": "Resumen breve del detalle agregado", "respuesta": "¡Anotado! Sumamos ese detalle a su solicitud." }`;
 
-const activeChats = new Map();          // jid -> { history, updatedAt, recentProjectId, recentProjectAt }
-const humanPausedChats = new Map();     // jid -> expiresAt
-const pendingBuffers = new Map();       // jid -> { items: string[], pushName: string, timer: Timeout }
-const processingJids = new Set();       // jid en curso
+const activeChats = new Map();          // chatKey -> { history, updatedAt, recentProjectId, recentProjectAt }
+const humanPausedChats = new Map();     // chatKey -> expiresAt
+const pendingBuffers = new Map();       // chatKey -> { items, pushName, replyJid, altJid, timer }
+const processingChats = new Set();      // chatKey en curso
+const processedMsgIds = new Set();      // deduplicación de msg.key.id
+const jidAliasMap = new Map();          // @lid normalizado -> @s.whatsapp.net normalizado
 
 const MAX_CHAT_HISTORY = 16;
 const CHAT_TTL_MS = 12 * 60 * 60 * 1000;
 const HUMAN_PAUSE_MS = 2 * 60 * 60 * 1000;
 const RECENT_ORDER_WINDOW_MS = 2 * 60 * 60 * 1000;
-const DEBOUNCE_MS = 4500;
+const DEBOUNCE_MS = 5000;
 const MAX_MSG_AGE_SECONDS = 180;
 
 // Caché de teléfonos internos (empleados activos) para que el bot NUNCA los atienda como clientes
@@ -84,15 +86,106 @@ let internalPhonesCache = new Set();
 let internalPhonesUpdatedAt = 0;
 const INTERNAL_PHONES_TTL_MS = 3 * 60 * 1000;
 
+// Diagnóstico en memoria (visible en /api/whatsapp/status)
+const botDiagnostics = {
+  lastIncomingAt: null,
+  lastRepliedAt: null,
+  lastSkippedReason: null,
+  lastError: null,
+  repliesSent: 0
+};
+
+export function getBotDiagnostics() {
+  return {
+    ...botDiagnostics,
+    activeChatsCount: activeChats.size,
+    pausedChatsCount: humanPausedChats.size
+  };
+}
+
 setInterval(() => {
   const now = Date.now();
-  for (const [jid, entry] of activeChats.entries()) {
-    if (now - entry.updatedAt > CHAT_TTL_MS) activeChats.delete(jid);
+  for (const [key, entry] of activeChats.entries()) {
+    if (now - entry.updatedAt > CHAT_TTL_MS) activeChats.delete(key);
   }
-  for (const [jid, expiresAt] of humanPausedChats.entries()) {
-    if (now > expiresAt) humanPausedChats.delete(jid);
+  for (const [key, expiresAt] of humanPausedChats.entries()) {
+    if (now > expiresAt) humanPausedChats.delete(key);
   }
 }, 30 * 60 * 1000);
+
+function stripDeviceFromJid(jid) {
+  if (!jid || typeof jid !== 'string') return '';
+  const [userPart, domainPart] = jid.split('@');
+  if (!domainPart) return jid.trim();
+  const cleanUser = userPart.split(':')[0];
+  return `${cleanUser}@${domainPart}`;
+}
+
+function isPhoneJid(jid) {
+  return typeof jid === 'string' && jid.endsWith('@s.whatsapp.net');
+}
+
+function isLidJid(jid) {
+  return typeof jid === 'string' && jid.endsWith('@lid');
+}
+
+function extractDigits(jid) {
+  if (!jid || typeof jid !== 'string') return '';
+  return jid.split('@')[0].split(':')[0].replace(/[^0-9]/g, '');
+}
+
+function isHiddenMetaLid(phoneJid, digits) {
+  if (!phoneJid || isLidJid(phoneJid)) return true;
+  return digits.length < 10 || digits.length > 13;
+}
+
+/**
+ * Unifica la identidad de una misma persona aunque WhatsApp alterne entre @lid y @s.whatsapp.net.
+ */
+function resolveConversationIdentity(rawRemoteJid, rawAltJid = null) {
+  const remote = stripDeviceFromJid(rawRemoteJid);
+  const alt = stripDeviceFromJid(rawAltJid);
+
+  let phoneJid = null;
+  let lidJid = null;
+
+  if (isPhoneJid(remote)) phoneJid = remote;
+  else if (isLidJid(remote)) lidJid = remote;
+
+  if (isPhoneJid(alt)) phoneJid = alt;
+  else if (isLidJid(alt)) lidJid = alt;
+
+  if (lidJid && phoneJid) {
+    const prevKey = jidAliasMap.get(lidJid);
+    jidAliasMap.set(lidJid, phoneJid);
+
+    // Si existía estado previo bajo @lid, migrarlo a phoneJid para no perder memoria
+    if (prevKey !== phoneJid) {
+      if (activeChats.has(lidJid) && !activeChats.has(phoneJid)) {
+        activeChats.set(phoneJid, activeChats.get(lidJid));
+        activeChats.delete(lidJid);
+      }
+      if (humanPausedChats.has(lidJid) && !humanPausedChats.has(phoneJid)) {
+        humanPausedChats.set(phoneJid, humanPausedChats.get(lidJid));
+        humanPausedChats.delete(lidJid);
+      }
+      if (pendingBuffers.has(lidJid) && !pendingBuffers.has(phoneJid)) {
+        pendingBuffers.set(phoneJid, pendingBuffers.get(lidJid));
+        pendingBuffers.delete(lidJid);
+      }
+    }
+  } else if (lidJid && !phoneJid && jidAliasMap.has(lidJid)) {
+    phoneJid = jidAliasMap.get(lidJid);
+  }
+
+  const chatKey = phoneJid || lidJid || remote;
+  const replyJid = remote || phoneJid || lidJid;
+  const fallbackReplyJid = phoneJid && phoneJid !== replyJid ? phoneJid : (alt && alt !== replyJid ? alt : null);
+  const safePhone = phoneJid ? extractDigits(phoneJid) : extractDigits(remote);
+  const hiddenPhone = isHiddenMetaLid(phoneJid || remote, safePhone);
+
+  return { chatKey, replyJid, fallbackReplyJid, phoneJid, safePhone, hiddenPhone };
+}
 
 async function isInternalEmployeePhone(rawPhone) {
   const digits = normalizePhoneDigits(rawPhone);
@@ -128,9 +221,9 @@ async function isInternalEmployeePhone(rawPhone) {
   );
 }
 
-function getChatState(jid) {
+function getChatState(chatKey) {
   return (
-    activeChats.get(jid) || {
+    activeChats.get(chatKey) || {
       history: [],
       updatedAt: Date.now(),
       recentProjectId: null,
@@ -139,11 +232,11 @@ function getChatState(jid) {
   );
 }
 
-function appendToHistory(jid, role, text, extra = {}) {
+function appendToHistory(chatKey, role, text, extra = {}) {
   if (!text) return;
-  const prev = getChatState(jid);
+  const prev = getChatState(chatKey);
   const history = [...prev.history, { role, parts: [{ text }] }].slice(-MAX_CHAT_HISTORY);
-  activeChats.set(jid, {
+  activeChats.set(chatKey, {
     ...prev,
     ...extra,
     history,
@@ -153,19 +246,23 @@ function appendToHistory(jid, role, text, extra = {}) {
 
 function unwrapMessage(message) {
   let m = message;
-  if (!m) return null;
-  if (m.ephemeralMessage?.message) m = m.ephemeralMessage.message;
-  if (m.viewOnceMessage?.message) m = m.viewOnceMessage.message;
-  if (m.viewOnceMessageV2?.message) m = m.viewOnceMessageV2.message;
-  if (m.documentWithCaptionMessage?.message) m = m.documentWithCaptionMessage.message;
-  return m;
+  for (let i = 0; i < 5 && m; i++) {
+    if (m.ephemeralMessage?.message) m = m.ephemeralMessage.message;
+    else if (m.viewOnceMessage?.message) m = m.viewOnceMessage.message;
+    else if (m.viewOnceMessageV2?.message) m = m.viewOnceMessageV2.message;
+    else if (m.viewOnceMessageV2Extension?.message) m = m.viewOnceMessageV2Extension.message;
+    else if (m.documentWithCaptionMessage?.message) m = m.documentWithCaptionMessage.message;
+    else if (m.deviceSentMessage?.message) m = m.deviceSentMessage.message;
+    else if (m.editedMessage?.message) m = m.editedMessage.message;
+    else break;
+  }
+  return m || null;
 }
 
 function extractIncomingContent(msg) {
   const m = unwrapMessage(msg?.message);
   if (!m) return null;
 
-  // Ignorar mensajes técnicos, stickers y reacciones
   if (
     m.protocolMessage ||
     m.reactionMessage ||
@@ -182,6 +279,8 @@ function extractIncomingContent(msg) {
     m.imageMessage?.caption ||
     m.videoMessage?.caption ||
     m.documentMessage?.caption ||
+    m.buttonsResponseMessage?.selectedDisplayText ||
+    m.listResponseMessage?.title ||
     ''
   ).trim();
 
@@ -201,10 +300,6 @@ function extractIncomingContent(msg) {
   return null;
 }
 
-function isHiddenMetaLid(remoteJid, safePhone) {
-  return remoteJid.includes('@lid') || safePhone.length >= 14;
-}
-
 function isPlaceholder(val) {
   const s = String(val || '').trim().toLowerCase();
   if (!s) return true;
@@ -217,9 +312,16 @@ function isPlaceholder(val) {
     'pendiente',
     'sin definir',
     'desconocido',
+    'oculto',
     'null',
     '-'
   ].includes(s);
+}
+
+function isValidClientPhone(val) {
+  if (isPlaceholder(val)) return false;
+  const digits = String(val || '').replace(/[^0-9]/g, '');
+  return digits.length >= 7 && digits.length <= 13;
 }
 
 function sanitizeReply(text, fallback = '¿En qué podemos servirle?') {
@@ -234,51 +336,63 @@ function sanitizeReply(text, fallback = '¿En qué podemos servirle?') {
   return clean;
 }
 
-async function processBufferedMessages(remoteJid) {
-  const buffer = pendingBuffers.get(remoteJid);
+async function sendBotReply(replyJid, fallbackReplyJid, text) {
+  try {
+    await sendWhatsAppMessage(replyJid, { text }, { skipOnWhatsApp: true });
+    botDiagnostics.lastRepliedAt = new Date().toISOString();
+    botDiagnostics.repliesSent += 1;
+    botDiagnostics.lastError = null;
+  } catch (err) {
+    if (fallbackReplyJid && fallbackReplyJid !== replyJid) {
+      console.warn(`[BOT] Falló envío a ${replyJid} (${err.message}), reintentando con ${fallbackReplyJid}...`);
+      await sendWhatsAppMessage(fallbackReplyJid, { text }, { skipOnWhatsApp: true });
+      botDiagnostics.lastRepliedAt = new Date().toISOString();
+      botDiagnostics.repliesSent += 1;
+      botDiagnostics.lastError = null;
+      return;
+    }
+    throw err;
+  }
+}
+
+async function processBufferedMessages(chatKey) {
+  const buffer = pendingBuffers.get(chatKey);
   if (!buffer || buffer.items.length === 0) return;
 
-  if (processingJids.has(remoteJid)) {
-    buffer.timer = setTimeout(() => processBufferedMessages(remoteJid), 2000);
+  if (processingChats.has(chatKey)) {
+    buffer.timer = setTimeout(() => processBufferedMessages(chatKey), 2000);
     return;
   }
 
-  pendingBuffers.delete(remoteJid);
+  pendingBuffers.delete(chatKey);
   const combinedText = buffer.items.join('\n').trim();
   const pushName = buffer.pushName || 'un cliente';
-  const altPhoneJid = buffer.altPhoneJid || null;
+  const { replyJid, fallbackReplyJid, safePhone, hiddenPhone } = buffer;
   if (!combinedText) return;
 
-  const pauseUntil = humanPausedChats.get(remoteJid);
+  const pauseUntil = humanPausedChats.get(chatKey);
   if (pauseUntil && Date.now() < pauseUntil) {
-    appendToHistory(remoteJid, 'user', combinedText);
+    appendToHistory(chatKey, 'user', combinedText);
     return;
   }
 
-  processingJids.add(remoteJid);
+  processingChats.add(chatKey);
 
   try {
-    const phoneSourceJid = altPhoneJid || remoteJid;
-    const rawPhone = phoneSourceJid.split('@')[0].split(':')[0];
-    const safePhone = rawPhone.replace(/[^0-9]/g, '');
-    const hiddenPhone = isHiddenMetaLid(phoneSourceJid, safePhone);
-
-    // Doble verificación: nunca atender empleados internos
     if (!hiddenPhone && (await isInternalEmployeePhone(safePhone))) {
+      botDiagnostics.lastSkippedReason = 'internal_employee_phone';
+      console.log(`[BOT] Ignorado en proceso: teléfono interno (${safePhone}).`);
       return;
     }
 
     if (!checkAiRateLimit()) {
-      await sendWhatsAppMessage(remoteJid, {
-        text: 'Un momento por favor, enseguida le atendemos.'
-      });
+      await sendBotReply(replyJid, fallbackReplyJid, 'Un momento por favor, enseguida le atendemos.');
       return;
     }
 
-    // Buscar proyectos existentes del cliente usando últimos 10 dígitos (cubre 0414... y 58414...)
     let clientProjects = [];
-    if (safePhone.length >= 7) {
-      const matchToken = !hiddenPhone && safePhone.length >= 10 ? safePhone.slice(-10) : safePhone;
+    if (!hiddenPhone && safePhone.length >= 7) {
+      const matchToken = safePhone.length >= 10 ? safePhone.slice(-10) : safePhone;
       const { data } = await supabase
         .from('proyectos')
         .select('id, titulo')
@@ -289,7 +403,7 @@ async function processBufferedMessages(remoteJid) {
       clientProjects = data || [];
     }
 
-    const chatState = getChatState(remoteJid);
+    const chatState = getChatState(chatKey);
     const hasRecentOrder = Boolean(
       chatState.recentProjectId &&
         Date.now() - chatState.recentProjectAt < RECENT_ORDER_WINDOW_MS
@@ -300,7 +414,7 @@ async function processBufferedMessages(remoteJid) {
     dynamicPrompt += `\n- Es primer mensaje del chat: ${chatState.history.length === 0 ? 'SÍ' : 'NO'}`;
     dynamicPrompt += `\n- Nombre de perfil WhatsApp: ${pushName}`;
     dynamicPrompt += hiddenPhone
-      ? `\n- Teléfono del chat: OCULTO (pídelo antes de registrar un pedido nuevo).`
+      ? `\n- Teléfono del chat: OCULTO POR META (OBLIGATORIO pedir su número de teléfono real antes de registrar un pedido nuevo).`
       : `\n- Teléfono del chat YA CONOCIDO: ${safePhone} (NO lo pidas de nuevo).`;
 
     if (hasRecentOrder) {
@@ -312,28 +426,30 @@ async function processBufferedMessages(remoteJid) {
       dynamicPrompt += `\n- Proyectos activos registrados de este cliente:\n${list}\nSi pregunta por avance, aplica Caso 5.`;
     }
 
-    const { text: rawResult } = await generateWithCascade({
+    const { text: rawResult, model } = await generateWithCascade({
       systemInstruction: dynamicPrompt,
       prompt: combinedText,
       history: chatState.history,
       jsonMode: true
     });
 
+    console.log(`[BOT] Respuesta IA (${model}) para ${chatKey}`);
+
     const classification = safeParseJson(rawResult, {
       tipo: 'conversacion',
       respuesta: 'Disculpe, ¿podría escribirnos brevemente en qué podemos ayudarle?'
     });
 
-    appendToHistory(remoteJid, 'user', combinedText);
+    appendToHistory(chatKey, 'user', combinedText);
 
     if (classification.tipo === 'escalar') {
       const replyText = sanitizeReply(
         classification.respuesta,
         'Entendido, un asesor comercial le atenderá a la brevedad.'
       );
-      appendToHistory(remoteJid, 'model', replyText);
-      await sendWhatsAppMessage(remoteJid, { text: replyText });
-      humanPausedChats.set(remoteJid, Date.now() + HUMAN_PAUSE_MS);
+      appendToHistory(chatKey, 'model', replyText);
+      await sendBotReply(replyJid, fallbackReplyJid, replyText);
+      humanPausedChats.set(chatKey, Date.now() + HUMAN_PAUSE_MS);
 
       const displayPhone = hiddenPhone ? '(Número oculto por Meta)' : safePhone;
       await notifyRoles({
@@ -365,8 +481,8 @@ async function processBufferedMessages(remoteJid) {
         classification.respuesta,
         '¡Anotado! Sumamos ese detalle a su solicitud.'
       );
-      appendToHistory(remoteJid, 'model', replyText);
-      await sendWhatsAppMessage(remoteJid, { text: replyText });
+      appendToHistory(chatKey, 'model', replyText);
+      await sendBotReply(replyJid, fallbackReplyJid, replyText);
       return;
     }
 
@@ -375,13 +491,12 @@ async function processBufferedMessages(remoteJid) {
       const empresa = String(classification.empresa || '').trim();
       const contacto = String(classification.nombre_cliente || '').trim();
       const rawCliPhone = String(classification.cliente_telefono || '').trim();
-      const telefonoFinal = !isPlaceholder(rawCliPhone)
+      const telefonoFinal = isValidClientPhone(rawCliPhone)
         ? rawCliPhone
-        : !hiddenPhone
+        : !hiddenPhone && isValidClientPhone(safePhone)
         ? safePhone
         : '';
 
-      // Validación estricta para evitar proyectos incompletos o con relleno
       const missing = [];
       if (isPlaceholder(titulo)) missing.push('el trabajo que necesita');
       if (isPlaceholder(empresa)) missing.push('el nombre de la empresa o negocio');
@@ -390,13 +505,13 @@ async function processBufferedMessages(remoteJid) {
 
       if (missing.length > 0) {
         const askText = `Para registrar su solicitud, ¿me indica por favor ${missing.join(' y ')}?`;
-        appendToHistory(remoteJid, 'model', askText);
-        await sendWhatsAppMessage(remoteJid, { text: askText });
+        appendToHistory(chatKey, 'model', askText);
+        await sendBotReply(replyJid, fallbackReplyJid, askText);
         return;
       }
 
       const confirmText = '¡Listo! Registramos su solicitud y un asesor comercial le contactará pronto.';
-      await sendWhatsAppMessage(remoteJid, { text: confirmText });
+      await sendBotReply(replyJid, fallbackReplyJid, confirmText);
 
       const lideres = await getProfilesByRoles([
         'director_comercial',
@@ -414,7 +529,7 @@ async function processBufferedMessages(remoteJid) {
       }));
 
       const nowIso = new Date().toISOString();
-      const notasFinales = `${String(classification.notas || '').trim()}\n\n[WJID:${safePhone}]`.trim();
+      const notasFinales = `${String(classification.notas || '').trim()}\n\n[WJID:${safePhone || chatKey}]`.trim();
 
       const { data: createdProj, error: insertErr } = await supabase
         .from('proyectos')
@@ -445,9 +560,9 @@ async function processBufferedMessages(remoteJid) {
       }
 
       appendToHistory(
-        remoteJid,
+        chatKey,
         'model',
-        `${confirmText} [Pedido registrado: ${titulo} | Empresa: ${empresa} | Contacto: ${contacto}]`,
+        `${confirmText} [Pedido registrado: ${titulo} | Empresa: ${empresa} | Contacto: ${contacto} | Tel: ${telefonoFinal}]`,
         createdProj?.id
           ? { recentProjectId: createdProj.id, recentProjectAt: Date.now() }
           : {}
@@ -455,94 +570,129 @@ async function processBufferedMessages(remoteJid) {
       return;
     }
 
-    // Caso 1 / 3 / 5 (conversacion por defecto)
     const replyText = sanitizeReply(classification.respuesta, '¿En qué podemos servirle?');
-    appendToHistory(remoteJid, 'model', replyText);
-    await sendWhatsAppMessage(remoteJid, { text: replyText });
+    appendToHistory(chatKey, 'model', replyText);
+    await sendBotReply(replyJid, fallbackReplyJid, replyText);
   } catch (err) {
+    botDiagnostics.lastError = err.message;
     console.error('[BOT] Error procesando mensaje entrante:', err.message);
   } finally {
-    processingJids.delete(remoteJid);
+    processingChats.delete(chatKey);
   }
 }
 
 export async function handleIncomingWhatsAppMessage(m) {
   try {
-    // Ignorar sincronización histórica al reconectar; procesar únicamente mensajes nuevos en vivo
     if (m?.type && m.type !== 'notify') return;
 
     const cfg = await getSystemConfig();
-    if (cfg.whatsapp_bot_activo === false) return;
+    if (cfg.whatsapp_bot_activo === false) {
+      botDiagnostics.lastSkippedReason = 'bot_disabled_in_config';
+      return;
+    }
 
     const messages = m?.messages || [];
     const nowSec = Math.floor(Date.now() / 1000);
 
     for (const msg of messages) {
-      if (!msg?.message) continue;
+      const msgId = msg?.key?.id;
+      if (msgId) {
+        if (processedMsgIds.has(msgId)) continue;
+        processedMsgIds.add(msgId);
+        setTimeout(() => processedMsgIds.delete(msgId), 10 * 60 * 1000);
+      }
 
-      const remoteJid = msg.key?.remoteJid;
-      if (!remoteJid || remoteJid.includes('@g.us') || remoteJid === 'status@broadcast') continue;
+      const rawRemoteJid = msg?.key?.remoteJid;
+      if (
+        !rawRemoteJid ||
+        rawRemoteJid.includes('@g.us') ||
+        rawRemoteJid.includes('@newsletter') ||
+        rawRemoteJid === 'status@broadcast'
+      ) {
+        continue;
+      }
 
-      // Descartar mensajes viejos acumulados (> 3 minutos)
+      if (!msg?.message) {
+        if (msg?.messageStubType) {
+          console.warn(`[BOT] Mensaje sin contenido descifrado de ${rawRemoteJid} (stub=${msg.messageStubType}).`);
+        }
+        continue;
+      }
+
       const msgTs = Number(msg.messageTimestamp?.low ?? msg.messageTimestamp ?? 0);
       if (msgTs > 0 && nowSec - msgTs > MAX_MSG_AGE_SECONDS) continue;
 
-      // 1. Si un humano respondió desde el WhatsApp de Global's (texto, audio, foto o PDF), pausar bot 2h
+      const identity = resolveConversationIdentity(rawRemoteJid, msg.key?.remoteJidAlt);
+      const { chatKey, replyJid, fallbackReplyJid, safePhone, hiddenPhone } = identity;
+
+      // 1. Si un humano respondió desde el WhatsApp de Global's, pausar bot 2h para esa persona
       if (msg.key.fromMe) {
         if (botSentMessageIds.has(msg.key.id)) continue;
 
-        const existingBuf = pendingBuffers.get(remoteJid);
+        const existingBuf = pendingBuffers.get(chatKey);
         if (existingBuf) {
           clearTimeout(existingBuf.timer);
-          pendingBuffers.delete(remoteJid);
+          pendingBuffers.delete(chatKey);
         }
 
         const humanContent = extractIncomingContent(msg);
-        if (humanContent) appendToHistory(remoteJid, 'model', humanContent);
-        humanPausedChats.set(remoteJid, Date.now() + HUMAN_PAUSE_MS);
-        console.log(`[BOT] Humano respondió a ${remoteJid}. Bot pausado 2h.`);
+        if (humanContent) appendToHistory(chatKey, 'model', humanContent);
+        humanPausedChats.set(chatKey, Date.now() + HUMAN_PAUSE_MS);
+        console.log(`[BOT] Humano respondió a ${chatKey}. Bot pausado 2h.`);
         continue;
       }
 
-      // 2. Ignorar mensajes de empleados internos (en Baileys 7, remoteJidAlt trae el teléfono real si remoteJid es @lid)
-      const phoneSourceJid = msg.key?.remoteJidAlt || remoteJid;
-      const rawPhone = phoneSourceJid.split('@')[0].split(':')[0];
-      const safePhone = rawPhone.replace(/[^0-9]/g, '');
-      if (!isHiddenMetaLid(phoneSourceJid, safePhone) && (await isInternalEmployeePhone(safePhone))) {
+      botDiagnostics.lastIncomingAt = new Date().toISOString();
+
+      // 2. Ignorar mensajes de empleados internos registrados en profiles
+      if (!hiddenPhone && (await isInternalEmployeePhone(safePhone))) {
+        botDiagnostics.lastSkippedReason = 'internal_employee_phone';
+        console.log(`[BOT] Mensaje ignorado: pertenece a un empleado interno (${safePhone}).`);
         continue;
       }
 
-      // 3. Extraer texto o marcador de multimedia (audio, imagen, documento, ubicación)
+      // 3. Extraer texto o marcador de multimedia
       const incomingContent = extractIncomingContent(msg);
       if (!incomingContent) continue;
 
-      const pauseUntil = humanPausedChats.get(remoteJid);
+      const pauseUntil = humanPausedChats.get(chatKey);
       if (pauseUntil && Date.now() < pauseUntil) {
-        appendToHistory(remoteJid, 'user', incomingContent);
+        botDiagnostics.lastSkippedReason = 'human_paused_2h';
+        appendToHistory(chatKey, 'user', incomingContent);
         continue;
       }
-      if (pauseUntil) humanPausedChats.delete(remoteJid);
+      if (pauseUntil) humanPausedChats.delete(chatKey);
 
-      // 4. Agrupar ráfagas durante DEBOUNCE_MS antes de responder
-      const altPhoneJid = msg.key?.remoteJidAlt || null;
-      const existing = pendingBuffers.get(remoteJid);
+      console.log(`[BOT] Entrante de ${chatKey} (${msg.pushName || 'cliente'}, telOculto=${hiddenPhone}): "${incomingContent.slice(0, 80)}"`);
+
+      // 4. Agrupar ráfagas de mensajes consecutivos durante DEBOUNCE_MS para responder una sola vez
+      const existing = pendingBuffers.get(chatKey);
       if (existing) {
         clearTimeout(existing.timer);
         existing.items.push(incomingContent);
         existing.pushName = msg.pushName || existing.pushName;
-        if (altPhoneJid) existing.altPhoneJid = altPhoneJid;
-        existing.timer = setTimeout(() => processBufferedMessages(remoteJid), DEBOUNCE_MS);
+        existing.replyJid = replyJid;
+        if (fallbackReplyJid) existing.fallbackReplyJid = fallbackReplyJid;
+        if (!hiddenPhone) {
+          existing.safePhone = safePhone;
+          existing.hiddenPhone = false;
+        }
+        existing.timer = setTimeout(() => processBufferedMessages(chatKey), DEBOUNCE_MS);
       } else {
-        const timer = setTimeout(() => processBufferedMessages(remoteJid), DEBOUNCE_MS);
-        pendingBuffers.set(remoteJid, {
+        const timer = setTimeout(() => processBufferedMessages(chatKey), DEBOUNCE_MS);
+        pendingBuffers.set(chatKey, {
           items: [incomingContent],
           pushName: msg.pushName || 'un cliente',
-          altPhoneJid,
+          replyJid,
+          fallbackReplyJid,
+          safePhone,
+          hiddenPhone,
           timer
         });
       }
     }
   } catch (err) {
+    botDiagnostics.lastError = err.message;
     console.error('[BOT] Error en handleIncomingWhatsAppMessage:', err.message);
   }
 }

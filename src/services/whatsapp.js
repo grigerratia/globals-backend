@@ -137,10 +137,10 @@ async function processWaQueue() {
   isProcessingWaQueue = true;
 
   while (waMessageQueue.length > 0 && !isShuttingDown && !manualDisconnected && !IS_WA_DISABLED) {
-    const { jid, message, resolve, reject } = waMessageQueue.shift();
+    const { jid, message, options, resolve, reject } = waMessageQueue.shift();
     try {
       if (clientSocket && waState === 'CONNECTED') {
-        const targetJid = await resolveCanonicalJid(jid);
+        const targetJid = options?.skipOnWhatsApp ? jid : await resolveCanonicalJid(jid);
         const result = await clientSocket.sendMessage(targetJid, message);
         if (result?.key?.id) {
           botSentMessageIds.add(result.key.id);
@@ -157,16 +157,16 @@ async function processWaQueue() {
     }
 
     if (waMessageQueue.length > 0) {
-      await new Promise((r) => setTimeout(r, 3500 + Math.random() * 3500));
+      await new Promise((r) => setTimeout(r, 2000 + Math.random() * 2000));
     }
   }
 
   isProcessingWaQueue = false;
 }
 
-export function sendWhatsAppMessage(jid, message) {
+export function sendWhatsAppMessage(jid, message, options = {}) {
   return new Promise((resolve, reject) => {
-    waMessageQueue.push({ jid, message, resolve, reject });
+    waMessageQueue.push({ jid, message, options, resolve, reject });
     processWaQueue();
   });
 }

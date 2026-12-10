@@ -234,4 +234,24 @@ export function startCronJobs() {
       }
     }
   }, { timezone: 'America/Caracas' });
+
+  // Domingos 3:00 AM - Limpieza automática para mantener Supabase liviano (notificaciones > 90d, audit_logs > 180d)
+  cron.schedule('0 3 * * 0', async () => {
+    console.log('[CRON 3:00AM DOM] Ejecutando limpieza de mantenimiento en Supabase...');
+    try {
+      const cutoffNotifs = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000).toISOString();
+      const cutoffAudit = new Date(Date.now() - 180 * 24 * 60 * 60 * 1000).toISOString();
+
+      const [notifRes, auditRes] = await Promise.all([
+        supabase.from('notificaciones').delete().lt('created_at', cutoffNotifs),
+        supabase.from('audit_logs').delete().lt('created_at', cutoffAudit)
+      ]);
+
+      if (notifRes.error) console.warn('[MANTENIMIENTO] Error limpiando notificaciones:', notifRes.error.message);
+      if (auditRes.error) console.warn('[MANTENIMIENTO] Error limpiando audit_logs:', auditRes.error.message);
+      console.log('[MANTENIMIENTO] Limpieza semanal completada.');
+    } catch (err) {
+      console.error('[MANTENIMIENTO] Error:', err.message);
+    }
+  }, { timezone: 'America/Caracas' });
 }

@@ -8,6 +8,7 @@ import {
   isWhatsAppConnected,
   sendWhatsAppMessage
 } from '../services/whatsapp.js';
+import { getBotDiagnostics } from '../bot/whatsappBot.js';
 import { toWhatsAppJid } from '../utils/phone.js';
 import {
   computeDesignerGoalsProgress,
@@ -43,7 +44,10 @@ router.get(
   requireAuth,
   requireRole('direccion_general', 'director_comercial', 'gerente_operaciones'),
   (_req, res) => {
-    res.json(getWhatsAppStatus());
+    res.json({
+      ...getWhatsAppStatus(),
+      bot: getBotDiagnostics()
+    });
   }
 );
 
