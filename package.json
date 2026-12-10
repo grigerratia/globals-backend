@@ -21,7 +21,7 @@
     "firebase-admin": "^14.4.0",
     "node-cron": "^4.6.0",
     "qrcode": "^1.5.4",
-    "@whiskeysockets/baileys": "^6.7.9",
+    "@whiskeysockets/baileys": "^7.2.0",
     "pino": "^9.4.0"
   }
 }

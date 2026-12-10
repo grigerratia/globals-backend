@@ -245,6 +245,7 @@ async function processBufferedMessages(remoteJid) {
   pendingBuffers.delete(remoteJid);
   const combinedText = buffer.items.join('\n').trim();
   const pushName = buffer.pushName || 'un cliente';
+  const altPhoneJid = buffer.altPhoneJid || null;
   if (!combinedText) return;
 
   const pauseUntil = humanPausedChats.get(remoteJid);
@@ -256,9 +257,10 @@ async function processBufferedMessages(remoteJid) {
   processingJids.add(remoteJid);
 
   try {
-    const rawPhone = remoteJid.split('@')[0].split(':')[0];
+    const phoneSourceJid = altPhoneJid || remoteJid;
+    const rawPhone = phoneSourceJid.split('@')[0].split(':')[0];
     const safePhone = rawPhone.replace(/[^0-9]/g, '');
-    const hiddenPhone = isHiddenMetaLid(remoteJid, safePhone);
+    const hiddenPhone = isHiddenMetaLid(phoneSourceJid, safePhone);
 
     // Doble verificación: nunca atender empleados internos
     if (!hiddenPhone && (await isInternalEmployeePhone(safePhone))) {
@@ -498,10 +500,11 @@ export async function handleIncomingWhatsAppMessage(m) {
         continue;
       }
 
-      // 2. Ignorar mensajes de empleados internos (el bot atiende SOLO clientes externos)
-      const rawPhone = remoteJid.split('@')[0].split(':')[0];
+      // 2. Ignorar mensajes de empleados internos (en Baileys 7, remoteJidAlt trae el teléfono real si remoteJid es @lid)
+      const phoneSourceJid = msg.key?.remoteJidAlt || remoteJid;
+      const rawPhone = phoneSourceJid.split('@')[0].split(':')[0];
       const safePhone = rawPhone.replace(/[^0-9]/g, '');
-      if (!isHiddenMetaLid(remoteJid, safePhone) && (await isInternalEmployeePhone(safePhone))) {
+      if (!isHiddenMetaLid(phoneSourceJid, safePhone) && (await isInternalEmployeePhone(safePhone))) {
         continue;
       }
 
@@ -517,17 +520,20 @@ export async function handleIncomingWhatsAppMessage(m) {
       if (pauseUntil) humanPausedChats.delete(remoteJid);
 
       // 4. Agrupar ráfagas durante DEBOUNCE_MS antes de responder
+      const altPhoneJid = msg.key?.remoteJidAlt || null;
       const existing = pendingBuffers.get(remoteJid);
       if (existing) {
         clearTimeout(existing.timer);
         existing.items.push(incomingContent);
         existing.pushName = msg.pushName || existing.pushName;
+        if (altPhoneJid) existing.altPhoneJid = altPhoneJid;
         existing.timer = setTimeout(() => processBufferedMessages(remoteJid), DEBOUNCE_MS);
       } else {
         const timer = setTimeout(() => processBufferedMessages(remoteJid), DEBOUNCE_MS);
         pendingBuffers.set(remoteJid, {
           items: [incomingContent],
           pushName: msg.pushName || 'un cliente',
+          altPhoneJid,
           timer
         });
       }

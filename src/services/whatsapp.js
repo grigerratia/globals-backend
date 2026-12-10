@@ -8,7 +8,9 @@ import {
   BufferJSON,
   proto,
   fetchLatestBaileysVersion,
-  Browsers
+  Browsers,
+  makeCacheableSignalKeyStore,
+  jidNormalizedUser
 } from '@whiskeysockets/baileys';
 import { supabase } from '../config/supabase.js';
 
@@ -96,6 +98,14 @@ async function isCurrentLeaseOwner() {
 async function resolveCanonicalJid(jid) {
   if (!jid || jid.includes('@lid') || jid.includes('@g.us')) return jid;
   if (!clientSocket || waState !== 'CONNECTED') return jid;
+
+  // Si el destinatario es la propia línea conectada (ej. mensaje de prueba a uno mismo), usar el JID propio normalizado
+  const ownJid = clientSocket.user?.id ? jidNormalizedUser(clientSocket.user.id) : null;
+  const targetUser = jid.split('@')[0].split(':')[0];
+  const ownUser = ownJid ? ownJid.split('@')[0].split(':')[0] : null;
+  if (ownJid && targetUser && ownUser && targetUser === ownUser) {
+    return ownJid;
+  }
 
   const cached = verifiedJidCache.get(jid);
   if (cached && cached.expiresAt > Date.now()) {
@@ -431,6 +441,7 @@ export async function connectToWhatsApp(onMessage, { skipStartupDelay = false } 
     }
 
     const { state, saveCreds } = await useSupabaseAuthState('whatsapp_auth');
+    const waLogger = pino({ level: 'silent' });
 
     const prevSock = clientSocket;
     clientSocket = null;
@@ -438,10 +449,12 @@ export async function connectToWhatsApp(onMessage, { skipStartupDelay = false } 
 
     const sock = makeWASocket({
       version,
-      browser: Browsers.ubuntu('Chrome'),
-      auth: state,
-      printQRInTerminal: false,
-      logger: pino({ level: 'silent' }),
+      browser: Browsers.macOS('Chrome'),
+      auth: {
+        creds: state.creds,
+        keys: makeCacheableSignalKeyStore(state.keys, waLogger)
+      },
+      logger: waLogger,
       syncFullHistory: false,
       markOnlineOnConnect: false,
       connectTimeoutMs: 60000,
