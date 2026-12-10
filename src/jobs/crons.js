@@ -19,7 +19,7 @@ export function startCronJobs() {
     try {
       const { data: tasks, error } = await supabase
         .from('pendientes')
-        .select('id, user_id, titulo, fecha_limite')
+        .select('id, user_id, responsable_id, titulo, fecha_limite')
         .eq('completado', false)
         .order('fecha_limite', { ascending: true, nullsFirst: false });
 
@@ -31,9 +31,10 @@ export function startCronJobs() {
 
       const byUser = new Map();
       for (const t of tasks) {
-        if (!t.user_id) continue;
-        if (!byUser.has(t.user_id)) byUser.set(t.user_id, []);
-        byUser.get(t.user_id).push(t);
+        const targetId = t.responsable_id || t.user_id;
+        if (!targetId) continue;
+        if (!byUser.has(targetId)) byUser.set(targetId, []);
+        byUser.get(targetId).push(t);
       }
 
       const profiles = await getProfilesByIds([...byUser.keys()]);

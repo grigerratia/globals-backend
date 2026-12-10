@@ -117,8 +117,8 @@ async function buildLiveSnapshot(user) {
     user?.id
       ? supabase
           .from('pendientes')
-          .select('id, titulo, descripcion, fecha_limite, completado')
-          .eq('user_id', user.id)
+          .select('id, user_id, responsable_id, responsable_nombre, titulo, descripcion, fecha_limite, levantamiento_id, levantamiento_label, completado')
+          .or(`user_id.eq.${user.id},responsable_id.eq.${user.id}`)
           .order('completado', { ascending: true })
           .order('fecha_limite', { ascending: true, nullsFirst: false })
           .limit(35)
@@ -229,6 +229,8 @@ async function buildLiveSnapshot(user) {
     titulo: t.titulo,
     descripcion: t.descripcion || '',
     fecha_limite: t.fecha_limite || null,
+    responsable_nombre: t.responsable_nombre || '',
+    levantamiento_label: t.levantamiento_label || '',
     completado: Boolean(t.completado)
   }));
 
@@ -269,8 +271,8 @@ HERRAMIENTAS:
 10. "levantamiento_a_proyecto": { "levantamiento_id": "uuid", "columna_destino": string|null }
 11. "configurar_meta_diseno": { "meta_cantidad": number|null, "periodo_dias": number|null, "activo": boolean|null, "reiniciar_periodo": boolean }
 12. "enviar_reporte_metas": {}
-13. "crear_pendiente": { "titulo": "string", "descripcion": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|null, "dias_limite": number|null }
-  - Úsala cuando el usuario pida anotar, guardar o recordar una tarea personal o pendiente. Si menciona "hoy" usa la fecha de hoy; si menciona "mañana" usa dias_limite: 1; si menciona una fecha/hora específica, pásala en fecha_limite.
+13. "crear_pendiente": { "titulo": "string", "descripcion": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|null, "dias_limite": number|null, "responsable_id": "uuid"|null, "levantamiento_id": "uuid"|null }
+  - Úsala cuando el usuario pida anotar, guardar o recordar una tarea o pendiente (propio o asignado a alguien del equipo si es admin). Si menciona "hoy" usa la fecha de hoy; si menciona "mañana" usa dias_limite: 1; si menciona un levantamiento, enlaza levantamiento_id.
 14. "completar_pendiente": { "pendiente_id": "uuid", "completado": boolean }
 15. "editar_pendiente": { "pendiente_id": "uuid", "titulo": string|null, "descripcion": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|"null"|null }
 16. "eliminar_pendiente": { "pendiente_id": "uuid" }
@@ -867,26 +869,46 @@ async function executeTool(tool, user, snapshot) {
       return { reply: 'Necesito saber qué tarea quieres anotar en tus pendientes.', mutated: false };
     }
     const fechaLimiteIso = parseCaracasDeadline(args.fecha_limite, args.dias_limite ?? null);
+    const isAdminUser = ['master', 'direccion_general', 'director_comercial', 'gerente_operaciones', 'admin_rrhh'].includes(user.rol);
+    const respProfile = isAdminUser && args.responsable_id
+      ? (snapshot.profiles || []).find((p) => String(p.id) === String(args.responsable_id))
+      : null;
+    const levTarget = args.levantamiento_id
+      ? (snapshot.levantamientos || []).find((l) => String(l.id) === String(args.levantamiento_id))
+      : null;
+
+    const levLabel = levTarget
+      ? [levTarget.cliente_empresa, levTarget.tipo_trabajo].filter(Boolean).join(' · ')
+      : '';
+
     const { data: created, error } = await supabase
       .from('pendientes')
       .insert([
         {
           user_id: user.id,
+          responsable_id: respProfile ? respProfile.id : user.id,
+          responsable_nombre: respProfile ? (respProfile.nombre || respProfile.email || '') : (user.nombre || ''),
+          creado_por_nombre: user.nombre || '',
           titulo,
           descripcion: String(args.descripcion || '').trim(),
           fecha_limite: fechaLimiteIso,
+          levantamiento_id: levTarget ? levTarget.id : null,
+          levantamiento_label: levLabel,
           completado: false
         }
       ])
-      .select('id, titulo, fecha_limite')
+      .select('id, titulo, fecha_limite, responsable_nombre')
       .single();
 
     if (error) throw error;
     const limiteTxt = created.fecha_limite
       ? ` con límite ${new Date(created.fecha_limite).toLocaleDateString('es-VE', { day: '2-digit', month: 'short', timeZone: 'America/Caracas' })}`
       : '';
+    const respTxt = respProfile && respProfile.id !== user.id
+      ? ` asignado a **${respProfile.nombre}**`
+      : '';
     return {
-      reply: `Listo, anoté en tus pendientes: **${created.titulo}**${limiteTxt}.`,
+      reply: `Listo, anoté el pendiente: **${created.titulo}**${respTxt}${limiteTxt}.`,
       mutated: true
     };
   }
@@ -904,8 +926,7 @@ async function executeTool(tool, user, snapshot) {
         completado_at: done ? new Date().toISOString() : null,
         updated_at: new Date().toISOString()
       })
-      .eq('id', target.id)
-      .eq('user_id', user.id);
+      .eq('id', target.id);
 
     if (error) throw error;
     return {
@@ -933,8 +954,7 @@ async function executeTool(tool, user, snapshot) {
     const { error } = await supabase
       .from('pendientes')
       .update(updates)
-      .eq('id', target.id)
-      .eq('user_id', user.id);
+      .eq('id', target.id);
 
     if (error) throw error;
     return {
@@ -951,8 +971,7 @@ async function executeTool(tool, user, snapshot) {
     const { error } = await supabase
       .from('pendientes')
       .delete()
-      .eq('id', target.id)
-      .eq('user_id', user.id);
+      .eq('id', target.id);
 
     if (error) throw error;
     return {
