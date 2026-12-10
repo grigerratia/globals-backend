@@ -1,4 +1,4 @@
--- Módulo Pendientes (tareas por usuario con imágenes, responsables y vínculo a levantamientos)
+-- Módulo Pendientes (privado: solo lo ve quien lo crea y el responsable asignado por un admin)
 -- Seguro de ejecutar tanto si la tabla es nueva como si ya existe en Supabase -> SQL Editor
 
 CREATE TABLE IF NOT EXISTS public.pendientes (
@@ -11,7 +11,7 @@ CREATE TABLE IF NOT EXISTS public.pendientes (
   descripcion text DEFAULT '',
   fecha_limite timestamptz,
   imagenes jsonb NOT NULL DEFAULT '[]'::jsonb,
-  levantamiento_id uuid REFERENCES public.levantamientos(id) ON DELETE SET NULL,
+  levantamiento_id text,
   levantamiento_label text DEFAULT '',
   completado boolean NOT NULL DEFAULT false,
   completado_at timestamptz,
@@ -25,7 +25,7 @@ ALTER TABLE public.pendientes
   ADD COLUMN IF NOT EXISTS responsable_nombre text DEFAULT '',
   ADD COLUMN IF NOT EXISTS creado_por_nombre text DEFAULT '',
   ADD COLUMN IF NOT EXISTS imagenes jsonb NOT NULL DEFAULT '[]'::jsonb,
-  ADD COLUMN IF NOT EXISTS levantamiento_id uuid REFERENCES public.levantamientos(id) ON DELETE SET NULL,
+  ADD COLUMN IF NOT EXISTS levantamiento_id text,
   ADD COLUMN IF NOT EXISTS levantamiento_label text DEFAULT '';
 
 CREATE INDEX IF NOT EXISTS idx_pendientes_user_estado_fecha
@@ -39,19 +39,16 @@ CREATE INDEX IF NOT EXISTS idx_pendientes_levantamiento
 
 ALTER TABLE public.pendientes ENABLE ROW LEVEL SECURITY;
 
+-- Privacidad estricta: solo el creador o el responsable asignado puede ver el pendiente
 DROP POLICY IF EXISTS "pendientes_select_own" ON public.pendientes;
 CREATE POLICY "pendientes_select_own"
   ON public.pendientes FOR SELECT
   USING (
     auth.uid() = user_id
     OR auth.uid() = responsable_id
-    OR EXISTS (
-      SELECT 1 FROM public.profiles p
-      WHERE p.id = auth.uid()
-        AND p.rol IN ('master', 'direccion_general', 'director_comercial', 'gerente_operaciones', 'admin_rrhh')
-    )
   );
 
+-- Cualquiera puede crear sus propios pendientes; solo admins pueden asignar a otra persona como responsable
 DROP POLICY IF EXISTS "pendientes_insert_own" ON public.pendientes;
 CREATE POLICY "pendientes_insert_own"
   ON public.pendientes FOR INSERT
@@ -68,39 +65,24 @@ CREATE POLICY "pendientes_insert_own"
     )
   );
 
+-- Tanto el creador como el responsable asignado pueden actualizarlo (ej. marcarlo como completado)
 DROP POLICY IF EXISTS "pendientes_update_own" ON public.pendientes;
 CREATE POLICY "pendientes_update_own"
   ON public.pendientes FOR UPDATE
   USING (
     auth.uid() = user_id
     OR auth.uid() = responsable_id
-    OR EXISTS (
-      SELECT 1 FROM public.profiles p
-      WHERE p.id = auth.uid()
-        AND p.rol IN ('master', 'direccion_general', 'director_comercial', 'gerente_operaciones', 'admin_rrhh')
-    )
   )
   WITH CHECK (
     auth.uid() = user_id
     OR auth.uid() = responsable_id
-    OR EXISTS (
-      SELECT 1 FROM public.profiles p
-      WHERE p.id = auth.uid()
-        AND p.rol IN ('master', 'direccion_general', 'director_comercial', 'gerente_operaciones', 'admin_rrhh')
-    )
   );
 
+-- Solo quien creó el pendiente puede eliminarlo
 DROP POLICY IF EXISTS "pendientes_delete_own" ON public.pendientes;
 CREATE POLICY "pendientes_delete_own"
   ON public.pendientes FOR DELETE
-  USING (
-    auth.uid() = user_id
-    OR EXISTS (
-      SELECT 1 FROM public.profiles p
-      WHERE p.id = auth.uid()
-        AND p.rol IN ('master', 'direccion_general', 'director_comercial', 'gerente_operaciones', 'admin_rrhh')
-    )
-  );
+  USING (auth.uid() = user_id);
 
 DO $$
 BEGIN
@@ -114,3 +96,5 @@ BEGIN
     ALTER PUBLICATION supabase_realtime ADD TABLE public.pendientes;
   END IF;
 END $$;
+
+NOTIFY pgrst, 'reload schema';

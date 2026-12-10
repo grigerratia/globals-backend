@@ -13,31 +13,33 @@ const ROLES_PHASE_KEYWORDS = {
 };
 
 export function startCronJobs() {
-  // 8:00 AM - Recordatorio diario de Pendientes sin completar por usuario (Push + WhatsApp)
-  cron.schedule('0 8 * * *', async () => {
-    console.log('[CRON 8:00AM] Enviando resumen matutino de pendientes...');
+  // 8:15 AM - Resumen diario unificado por persona: Proyectos + Pendientes (Push + WhatsApp)
+  cron.schedule('15 8 * * *', async () => {
+    console.log('[CRON 8:15AM] Ejecutando resumen diario (proyectos + pendientes)...');
     try {
-      const { data: tasks, error } = await supabase
-        .from('pendientes')
-        .select('id, user_id, responsable_id, titulo, fecha_limite')
-        .eq('completado', false)
-        .order('fecha_limite', { ascending: true, nullsFirst: false });
+      const [proyRes, pendRes] = await Promise.all([
+        supabase
+          .from('proyectos')
+          .select('*')
+          .not('estado', 'in', '("Entregado y Cerrado","Entregado y cerrado","Archivado","Cancelado","Cancelado_Oculto")'),
+        supabase
+          .from('pendientes')
+          .select('id, user_id, responsable_id, titulo, fecha_limite')
+          .eq('completado', false)
+          .order('fecha_limite', { ascending: true, nullsFirst: false })
+      ]);
 
-      if (error) {
-        console.warn('[CRON 8:00AM] No se pudieron leer pendientes:', error.message);
-        return;
+      const proyectos = proyRes.error ? [] : proyRes.data || [];
+      const pendientes = pendRes.error ? [] : pendRes.data || [];
+
+      if (pendRes.error) {
+        console.warn('[CRON 8:15AM] No se pudieron leer pendientes:', pendRes.error.message);
       }
-      if (!tasks?.length) return;
 
-      const byUser = new Map();
-      for (const t of tasks) {
-        const targetId = t.responsable_id || t.user_id;
-        if (!targetId) continue;
-        if (!byUser.has(targetId)) byUser.set(targetId, []);
-        byUser.get(targetId).push(t);
-      }
+      if (!proyectos.length && !pendientes.length) return;
 
-      const profiles = await getProfilesByIds([...byUser.keys()]);
+      const hoyNorm = new Date();
+      hoyNorm.setHours(0, 0, 0, 0);
       const now = Date.now();
       const SOON_MS = 48 * 60 * 60 * 1000;
 
@@ -54,117 +56,101 @@ export function startCronJobs() {
         }
       };
 
+      const allUserIds = new Set();
+      for (const pry of proyectos) {
+        for (const enc of pry.encargados || []) {
+          const uid = enc.user_id || enc.id;
+          if (uid) allUserIds.add(uid);
+        }
+      }
+
+      const pendientesByUser = new Map();
+      for (const t of pendientes) {
+        const targetId = t.responsable_id || t.user_id;
+        if (!targetId) continue;
+        allUserIds.add(targetId);
+        if (!pendientesByUser.has(targetId)) pendientesByUser.set(targetId, []);
+        pendientesByUser.get(targetId).push(t);
+      }
+
+      if (allUserIds.size === 0) return;
+
+      const profiles = await getProfilesByIds([...allUserIds]);
+
       for (const profile of profiles) {
-        const userTasks = byUser.get(profile.id) || [];
-        if (userTasks.length === 0) continue;
+        const activos = [];
+        const retrasados = [];
+        const atencion = [];
+        const keywords = ROLES_PHASE_KEYWORDS[profile.rol] || [];
 
-        const vencidas = [];
-        const pronto = [];
-        const normales = [];
+        for (const pry of proyectos) {
+          const assigned = (pry.encargados || []).some(e => (e.user_id || e.id) === profile.id);
+          if (!assigned) continue;
 
-        for (const t of userTasks) {
+          const est = (pry.estado || '').toLowerCase();
+          const requiereAtencion = keywords.some(kw => est.includes(kw));
+
+          let retrasado = false;
+          if (pry.fecha_entrega) {
+            const d = new Date(pry.fecha_entrega);
+            d.setHours(0, 0, 0, 0);
+            if (d < hoyNorm) retrasado = true;
+          }
+
+          if (retrasado) retrasados.push(pry.titulo);
+          else if (requiereAtencion) atencion.push(pry.titulo);
+          else activos.push(pry.titulo);
+        }
+
+        const userPendientes = pendientesByUser.get(profile.id) || [];
+        const pendVencidos = [];
+        const pendPronto = [];
+        const pendNormales = [];
+
+        for (const t of userPendientes) {
           if (t.fecha_limite) {
             const diff = new Date(t.fecha_limite).getTime() - now;
             const dateTxt = formatLimit(t.fecha_limite);
             const label = dateTxt ? `${t.titulo} (${dateTxt})` : t.titulo;
-            if (diff < 0) vencidas.push(label);
-            else if (diff <= SOON_MS) pronto.push(label);
-            else normales.push(label);
+            if (diff < 0) pendVencidos.push(label);
+            else if (diff <= SOON_MS) pendPronto.push(label);
+            else pendNormales.push(label);
           } else {
-            normales.push(t.titulo);
+            pendNormales.push(t.titulo);
           }
         }
 
-        const firstName = (profile.nombre || '').split(' ')[0] || 'Hola';
+        const hasProyectos = retrasados.length > 0 || atencion.length > 0 || activos.length > 0;
+        const hasPendientes = userPendientes.length > 0;
+        if (!hasProyectos && !hasPendientes) continue;
+
         const sections = [];
-        if (vencidas.length) sections.push(`🔴 *Vencidas (${vencidas.length})*\n${vencidas.map((x) => `• ${x}`).join('\n')}`);
-        if (pronto.length) sections.push(`🟡 *Por vencer (${pronto.length})*\n${pronto.map((x) => `• ${x}`).join('\n')}`);
-        if (normales.length) sections.push(`• *Pendientes (${normales.length})*\n${normales.map((x) => `• ${x}`).join('\n')}`);
+        if (retrasados.length) sections.push(`❌ *PROYECTOS RETRASADOS*:\n- ${retrasados.join('\n- ')}`);
+        if (atencion.length) sections.push(`⚡ *PROYECTOS QUE REQUIEREN TU ATENCIÓN HOY*:\n- ${atencion.join('\n- ')}`);
+        if (activos.length) sections.push(`✅ *OTROS PROYECTOS ACTIVOS*:\n- ${activos.join('\n- ')}`);
 
-        const waText = `☀️ Buenos días, ${firstName}. Tienes *${userTasks.length}* pendiente${userTasks.length === 1 ? '' : 's'} sin completar:\n\n${sections.join('\n\n')}`;
-        const pushSummary = [
-          vencidas.length ? `${vencidas.length} vencida${vencidas.length === 1 ? '' : 's'}` : '',
-          pronto.length ? `${pronto.length} por vencer` : '',
-          normales.length ? `${normales.length} pendiente${normales.length === 1 ? '' : 's'}` : ''
-        ]
-          .filter(Boolean)
-          .join(' · ');
+        if (pendVencidos.length) sections.push(`🔴 *PENDIENTES VENCIDOS*:\n- ${pendVencidos.join('\n- ')}`);
+        if (pendPronto.length) sections.push(`🟡 *PENDIENTES POR VENCER*:\n- ${pendPronto.join('\n- ')}`);
+        if (pendNormales.length) sections.push(`📌 *PENDIENTES*:\n- ${pendNormales.join('\n- ')}`);
 
-        await notifyProfiles({
-          profiles: [profile],
-          pushTitle: `Tienes ${userTasks.length} pendiente${userTasks.length === 1 ? '' : 's'} hoy`,
-          pushBody: `${pushSummary}: ${userTasks.slice(0, 3).map((t) => t.titulo).join(', ')}${userTasks.length > 3 ? '...' : ''}`,
-          waText,
-          data: { type: 'pendientes' }
-        });
-      }
-    } catch (err) {
-      console.error('[CRON 8:00AM] Error en resumen de pendientes:', err.message);
-    }
-  }, { timezone: 'America/Caracas' });
+        const intro = hasProyectos && hasPendientes
+          ? 'Aquí tienes tu resumen de proyectos y pendientes para hoy:'
+          : hasProyectos
+            ? 'Aquí tienes el resumen de tus proyectos:'
+            : 'Aquí tienes tus pendientes para hoy:';
 
-  // 8:15 AM - Resumen diario de proyectos por persona
-  cron.schedule('15 8 * * *', async () => {
-    console.log('[CRON 8:15AM] Ejecutando resumen diario...');
-    const { data: proyectos, error } = await supabase
-      .from('proyectos')
-      .select('*')
-      .not('estado', 'in', '("Entregado y Cerrado","Entregado y cerrado","Archivado","Cancelado","Cancelado_Oculto")');
-
-    if (error || !proyectos?.length) return;
-
-    const hoyNorm = new Date();
-    hoyNorm.setHours(0, 0, 0, 0);
-
-    const allUserIds = new Set();
-    for (const pry of proyectos) {
-      for (const enc of pry.encargados || []) {
-        const uid = enc.user_id || enc.id;
-        if (uid) allUserIds.add(uid);
-      }
-    }
-
-    const profiles = await getProfilesByIds([...allUserIds]);
-
-    for (const profile of profiles) {
-      const activos = [];
-      const retrasados = [];
-      const atencion = [];
-      const keywords = ROLES_PHASE_KEYWORDS[profile.rol] || [];
-
-      for (const pry of proyectos) {
-        const assigned = (pry.encargados || []).some(e => (e.user_id || e.id) === profile.id);
-        if (!assigned) continue;
-
-        const est = (pry.estado || '').toLowerCase();
-        const requiereAtencion = keywords.some(kw => est.includes(kw));
-
-        let retrasado = false;
-        if (pry.fecha_entrega) {
-          const d = new Date(pry.fecha_entrega);
-          d.setHours(0, 0, 0, 0);
-          if (d < hoyNorm) retrasado = true;
-        }
-
-        if (retrasado) retrasados.push(pry.titulo);
-        else if (requiereAtencion) atencion.push(pry.titulo);
-        else activos.push(pry.titulo);
-      }
-
-      if (retrasados.length || atencion.length || activos.length) {
-        let resumen = `¡Buenos días, ${profile.nombre}! ☀️\nAquí tienes el resumen de tus proyectos:\n\n`;
-        if (retrasados.length) resumen += `❌ *RETRASADOS*:\n- ${retrasados.join('\n- ')}\n\n`;
-        if (atencion.length) resumen += `⚡ *REQUIEREN TU ATENCIÓN HOY*:\n- ${atencion.join('\n- ')}\n\n`;
-        if (activos.length) resumen += `✅ *OTROS ACTIVOS*:\n- ${activos.join('\n- ')}\n\n`;
-        resumen += '¡Que tengas un excelente día!';
+        const resumen = `¡Buenos días, ${profile.nombre}! ☀️\n${intro}\n\n${sections.join('\n\n')}\n\n¡Que tengas un excelente día!`;
 
         await notifyProfiles({
           profiles: [profile],
           pushTitle: 'Tu Resumen Diario 📋',
           pushBody: resumen,
-          waText: resumen
+          waText: resumen,
+          data: { type: hasPendientes && !hasProyectos ? 'pendientes' : 'resumen_diario' }
         });
       }
+    } catch (err) {
+      console.error('[CRON 8:15AM] Error en resumen diario:', err.message);
     }
   }, { timezone: 'America/Caracas' });
 

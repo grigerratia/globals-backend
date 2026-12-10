@@ -13,6 +13,7 @@ const activeChannels = new Map();
 const projectCache = new Map();
 const propuestaCache = new Map();
 const levantamientoCache = new Map();
+const pendienteCache = new Map();
 
 const LEADERSHIP_ROLES = ['direccion_general', 'director_comercial'];
 const OPS_ROLES = ['direccion_general', 'director_comercial', 'gerente_operaciones', 'asistente_operaciones'];
@@ -170,9 +171,20 @@ function cachePropuesta(rec) {
   });
 }
 
+function cachePendiente(rec) {
+  if (!rec?.id) return;
+  pendienteCache.set(rec.id, {
+    id: rec.id,
+    user_id: rec.user_id,
+    responsable_id: rec.responsable_id || null,
+    titulo: rec.titulo || '',
+    completado: Boolean(rec.completado)
+  });
+}
+
 async function warmCaches() {
   try {
-    const [proyRes, propRes, levRes] = await Promise.all([
+    const [proyRes, propRes, levRes, pendRes] = await Promise.all([
       supabase
         .from('proyectos')
         .select('id, titulo, estado, cliente_empresa, cliente_nombre, encargados, encargados_materiales, encargados_diseno'),
@@ -181,12 +193,18 @@ async function warmCaches() {
         .select('id, titulo, cliente_empresa, estado, disenador_id, creado_por, prioridad, fecha_limite'),
       supabase
         .from('levantamientos')
-        .select('id, cliente_empresa, tipo_trabajo, medidas, responsable_id, responsable_nombre, creado_por, estado')
+        .select('id, cliente_empresa, tipo_trabajo, medidas, responsable_id, responsable_nombre, creado_por, estado'),
+      supabase
+        .from('pendientes')
+        .select('id, user_id, responsable_id, titulo, completado')
     ]);
     for (const p of proyRes.data || []) cacheProject(p);
     for (const pr of propRes.data || []) cachePropuesta(pr);
     for (const lv of levRes.data || []) cacheLevantamiento(lv);
-    console.log(`[REALTIME] Caché inicializada (${projectCache.size} proyectos, ${propuestaCache.size} propuestas).`);
+    if (!pendRes?.error) {
+      for (const td of pendRes.data || []) cachePendiente(td);
+    }
+    console.log(`[REALTIME] Caché inicializada (${projectCache.size} proyectos, ${propuestaCache.size} propuestas, ${pendienteCache.size} pendientes).`);
   } catch (err) {
     console.warn('[REALTIME] No se pudo precargar caché:', err.message);
   }
@@ -1138,6 +1156,82 @@ async function handleLevantamientoChange(payload) {
   }
 }
 
+function formatShortDateVE(iso) {
+  if (!iso) return '';
+  try {
+    return new Date(iso).toLocaleDateString('es-VE', {
+      day: '2-digit',
+      month: 'short',
+      timeZone: 'America/Caracas'
+    });
+  } catch {
+    return '';
+  }
+}
+
+async function notifyPendienteAssigned(rec) {
+  if (!rec?.responsable_id || rec.responsable_id === rec.user_id || rec.completado) return;
+  if (!shouldProcess(`pend-assign-${rec.id}-${rec.responsable_id}`, 10000)) return;
+
+  const targetProfiles = await getProfilesByIds([rec.responsable_id]);
+  if (!targetProfiles.length) return;
+
+  let asignador = rec.creado_por_nombre || '';
+  if (!asignador && rec.user_id) {
+    const creatorProfiles = await getProfilesByIds([rec.user_id]);
+    asignador = creatorProfiles[0]?.nombre || '';
+  }
+
+  const limiteTxt = formatShortDateVE(rec.fecha_limite);
+  const waLines = [
+    '📌 *Nuevo Pendiente Asignado*',
+    `*Tarea:* ${rec.titulo}`
+  ];
+  if (rec.descripcion) waLines.push(`*Nota:* ${rec.descripcion}`);
+  if (limiteTxt) waLines.push(`*Fecha límite:* ${limiteTxt}`);
+  if (rec.levantamiento_label) waLines.push(`*Levantamiento:* ${rec.levantamiento_label}`);
+  if (asignador) waLines.push(`*Asignado por:* ${asignador}`);
+
+  const pushParts = [
+    asignador ? `${asignador} te asignó: ${rec.titulo}` : rec.titulo,
+    limiteTxt ? `Límite: ${limiteTxt}` : ''
+  ].filter(Boolean);
+
+  await notifyProfiles({
+    profiles: targetProfiles,
+    pushTitle: '📌 Nuevo pendiente asignado',
+    pushBody: pushParts.join(' · '),
+    waText: waLines.join('\n'),
+    data: { type: 'pendientes', id: String(rec.id) }
+  });
+}
+
+async function handlePendienteChange(payload) {
+  const { eventType, new: newRec, old: rawOld = {} } = payload;
+
+  if (eventType === 'DELETE') {
+    if (rawOld?.id) pendienteCache.delete(rawOld.id);
+    return;
+  }
+
+  if (!newRec?.id) return;
+
+  if (eventType === 'INSERT') {
+    cachePendiente(newRec);
+    await notifyPendienteAssigned(newRec);
+    return;
+  }
+
+  if (eventType === 'UPDATE') {
+    const oldRec = Object.keys(rawOld).length > 1 ? rawOld : (pendienteCache.get(newRec.id) || {});
+    cachePendiente(newRec);
+
+    if (newRec.responsable_id && newRec.responsable_id !== oldRec.responsable_id) {
+      await notifyPendienteAssigned(newRec);
+    }
+  }
+}
+
 /* ============================================================================
  * INICIO DE CANALES REALTIME
  * ========================================================================== */
@@ -1174,6 +1268,7 @@ export function startRealtimeListeners() {
   });
 
   subscribeWithRetry('backend-levantamientos-updates', (ch) => {
-    ch.on('postgres_changes', { event: '*', schema: 'public', table: 'levantamientos' }, handleLevantamientoChange);
+    ch.on('postgres_changes', { event: '*', schema: 'public', table: 'levantamientos' }, handleLevantamientoChange)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'pendientes' }, handlePendienteChange);
   });
 }
