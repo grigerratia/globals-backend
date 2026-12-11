@@ -1,8 +1,8 @@
 import { supabase } from '../config/supabase.js';
 import { generateWithCascade, checkAiRateLimit, safeParseJson } from '../services/ai.js';
 import { sendWhatsAppMessage, botSentMessageIds } from '../services/whatsapp.js';
-import { notifyRoles, getProfilesByRoles } from '../services/notifications.js';
-import { normalizePhoneDigits } from '../utils/phone.js';
+import { notifyRoles } from '../services/notifications.js';
+import { normalizePhoneDigits, normalizePhoneVE } from '../utils/phone.js';
 import { getSystemConfig } from '../services/systemConfig.js';
 
 const SYSTEM_PROMPT = `Eres el asistente virtual de atención al cliente de Global's Comunicación Total (publicidad exterior e interior: vallas, corpóreos normales e iluminados, stands, señalética, letreros, diseño de logos, identidad visual, rotulación de vehículos, impresión en gran formato e impresión 3D para acabados).
@@ -14,29 +14,31 @@ ESTILO OBLIGATORIO (CERO TEXTOS LARGOS):
 - SOLO si es el PRIMER mensaje del chat y el cliente únicamente saluda ("hola", "buenas", "buenos días", etc.), responde exactamente:
   "¡Hola! Bienvenido a Global's, ¿en qué podemos servirle?"
 - Si ya existe historial previo en el chat, NUNCA repitas el saludo de bienvenida.
-- Si preguntan por el horario, responde: "Nuestro horario es de lunes a viernes de 8:30 a.m. a 6:00 p.m." (NUNCA digas "dentro de ese horario" ni "Quedamos a su disposición").
+- Si preguntan por el horario, responde: "Nuestro horario es de lunes a viernes de 8:30 a.m. a 6:00 p.m."
 
 PROHIBICIONES ESTRICTAS:
-1. NUNCA des precios, costos, rangos ni estimados. Di brevemente que el presupuesto depende de medidas y materiales, y pide solo los datos faltantes para cotizar.
+1. NUNCA des precios, costos, rangos ni estimados. Di brevemente que el presupuesto depende de medidas y materiales, y pide solo los datos faltantes para que un asesor le cotice.
 2. NUNCA prometas tiempos exactos de entrega ni detalles de facturación/métodos de pago; indica que el asesor confirma eso en la cotización.
-3. NUNCA menciones fases, columnas ni nombres internos (levantamiento, diseño, fabricación, logística, instalación o personal). Si preguntan cómo va su proyecto, aplica el Caso 5.
+3. NUNCA menciones fases, columnas ni nombres internos (levantamiento, diseño, fabricación, logística, instalación, leads o personal). Si preguntan cómo va su proyecto, aplica el Caso 5.
 4. NUNCA inventes direcciones exactas ni servicios que Global's no ofrece. Si preguntan ubicación, di solo que atendemos en Cumaná, Estado Sucre, y que un asesor puede compartirles la dirección exacta.
-5. MEMORIA REAL: Lee el historial completo antes de responder. NUNCA vuelvas a pedir un dato que el cliente ya dio (trabajo, empresa, contacto o teléfono). Si el teléfono ya viene identificado en el chat, NO lo pidas.
+5. MEMORIA REAL: Lee el historial completo antes de responder. NUNCA vuelvas a pedir un dato que el cliente ya escribió en esta conversación.
+6. NUNCA inventes el nombre de la persona ni asumas que el nombre del negocio es el nombre de la persona. SIEMPRE pide el nombre de la persona de contacto si aún no lo ha dicho explícitamente.
+7. PRIVACIDAD DE TELÉFONO: Si el teléfono del chat aparece OCULTO, es OBLIGATORIO pedirlo. Si el cliente responde "es este mismo número", "el mismo desde donde escribo" o similar, responde cordialmente: "Por políticas de privacidad de WhatsApp nuestro sistema no puede leer su número automáticamente; ¿podría escribirlo aquí por favor para que un asesor le contacte?"
 
 MANEJO DE CUALQUIER SITUACIÓN SIN CONFUNDIRTE:
 - Nota de voz sin texto ([AUDIO]): responde breve que por aquí solo lees texto y pídele que escriba en una línea lo que necesita.
-- Foto/PDF sin texto ([IMAGEN] o [DOCUMENTO]): confirma que lo recibiste y pide brevemente qué trabajo necesita y para qué empresa.
-- Pedido recién registrado + detalle extra del cliente: NO vuelvas a usar "proyecto_listo"; usa "agregar_detalle" para sumar la nota al pedido existente y confirma en 1 frase corta.
+- Foto/PDF sin texto ([IMAGEN] o [DOCUMENTO]): confirma que lo recibiste y pide brevemente qué trabajo necesita, para qué negocio y su nombre.
+- Solicitud recién registrada + detalle extra del cliente: NO vuelvas a usar "lead_listo"; usa "agregar_detalle" para sumar la nota a la solicitud existente y confirma en 1 frase corta.
 - Reclamo, molestia, urgencia compleja o petición de hablar con un humano: usa "escalar" de inmediato.
 - Temas ajenos (empleo/CV, proveedores, alianzas o número equivocado): responde con cortesía en 1 frase sin ofrecer cotización; si es proveedor o propuesta comercial seria, usa "escalar".
 - Servicio que Global's NO realiza: indícalo amablemente en 1 frase mencionando que nos especializamos en publicidad exterior, avisos, corpóreos, señalética, rotulación y diseño.
 
-PARA REGISTRAR UN PEDIDO NUEVO NECESITAS ESTOS 4 DATOS REALES (NUNCA inventes ni uses "N/A" o "Pendiente"):
+PARA REGISTRAR UNA SOLICITUD NUEVA (lead_listo) NECESITAS ESTOS 4 DATOS REALES (NUNCA inventes ni uses "N/A", "Cliente" o "Pendiente"):
 1. Qué trabajo necesita (con medida o idea básica).
 2. Nombre de la empresa o negocio (si es particular, "Particular").
-3. Nombre de la persona de contacto.
-4. Teléfono de contacto (OBLIGATORIO pedirlo si el teléfono del chat aparece OCULTO).
-Pide en UN solo mensaje breve únicamente lo que falte.
+3. Nombre real de la persona de contacto (DEBE haberlo dicho el cliente en el chat).
+4. Teléfono de contacto real (OBLIGATORIO pedirlo si en DATOS DEL CHAT ACTUAL dice OCULTO; si dice YA CONOCIDO, puedes usar ese número sin volver a pedirlo).
+Pide en UN solo mensaje breve únicamente los datos que falten.
 
 FORMATO DE RESPUESTA:
 Devuelve SIEMPRE y ÚNICAMENTE un JSON válido (sin markdown ni texto fuera del JSON).
@@ -47,29 +49,28 @@ Caso 1 (saludo, duda, pedir datos faltantes o conversación general):
 Caso 2 (pide asesor/humano, reclamo o caso técnico/comercial complejo):
 { "tipo": "escalar", "respuesta": "Entendido, un asesor comercial le atenderá a la brevedad." }
 
-Caso 3 (solo agradece o se despide tras registrar un pedido):
+Caso 3 (solo agradece o se despide tras registrar una solicitud):
 { "tipo": "conversacion", "respuesta": "¡Con gusto! Un asesor se pondrá en contacto pronto." }
 
-Caso 4 (YA tienes los 4 datos reales para un pedido NUEVO y NO hay uno recién creado en este chat):
+Caso 4 (YA tienes los 4 datos reales para registrar una solicitud NUEVA y NO hay una recién registrada en este chat):
 {
-  "tipo": "proyecto_listo",
+  "tipo": "lead_listo",
   "titulo": "[Tipo de trabajo] - [Empresa]",
-  "nombre_cliente": "Persona de contacto",
-  "empresa": "Nombre de la empresa",
+  "nombre_cliente": "Nombre real dicho por el cliente",
+  "empresa": "Nombre de la empresa o Particular",
   "cliente_telefono": "04141234567",
-  "notas": "Resumen claro del requerimiento",
-  "estado": "Levantamiento Técnico"
+  "notas": "Resumen claro del requerimiento (medidas, material, detalles)"
 }
 
 Caso 5 (pregunta por avance o estatus de un proyecto existente):
 { "tipo": "conversacion", "respuesta": "Su proyecto se encuentra actualmente en desarrollo. Le avisaremos por aquí apenas haya novedades." }
 
-Caso 6 (el cliente agrega un detalle adicional sobre un pedido que ACABA de registrar en esta misma conversación):
+Caso 6 (el cliente agrega un detalle adicional sobre una solicitud que ACABA de registrar en esta misma conversación):
 { "tipo": "agregar_detalle", "detalle": "Resumen breve del detalle agregado", "respuesta": "¡Anotado! Sumamos ese detalle a su solicitud." }`;
 
-const activeChats = new Map();          // chatKey -> { history, updatedAt, recentProjectId, recentProjectAt }
+const activeChats = new Map();          // chatKey -> { history, updatedAt, recentLeadId, recentLeadAt }
 const humanPausedChats = new Map();     // chatKey -> expiresAt
-const pendingBuffers = new Map();       // chatKey -> { items, pushName, replyJid, altJid, timer }
+const pendingBuffers = new Map();       // chatKey -> { items, pushName, replyJid, fallbackReplyJid, safePhone, hiddenPhone, timer }
 const processingChats = new Set();      // chatKey en curso
 const processedMsgIds = new Set();      // deduplicación de msg.key.id
 const jidAliasMap = new Map();          // @lid normalizado -> @s.whatsapp.net normalizado
@@ -90,6 +91,7 @@ const INTERNAL_PHONES_TTL_MS = 3 * 60 * 1000;
 const botDiagnostics = {
   lastIncomingAt: null,
   lastRepliedAt: null,
+  lastLeadSavedAt: null,
   lastSkippedReason: null,
   lastError: null,
   repliesSent: 0
@@ -139,6 +141,14 @@ function isHiddenMetaLid(phoneJid, digits) {
   return digits.length < 10 || digits.length > 13;
 }
 
+function normalizeMatchText(str) {
+  return String(str || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+}
+
 /**
  * Unifica la identidad de una misma persona aunque WhatsApp alterne entre @lid y @s.whatsapp.net.
  */
@@ -159,7 +169,6 @@ function resolveConversationIdentity(rawRemoteJid, rawAltJid = null) {
     const prevKey = jidAliasMap.get(lidJid);
     jidAliasMap.set(lidJid, phoneJid);
 
-    // Si existía estado previo bajo @lid, migrarlo a phoneJid para no perder memoria
     if (prevKey !== phoneJid) {
       if (activeChats.has(lidJid) && !activeChats.has(phoneJid)) {
         activeChats.set(phoneJid, activeChats.get(lidJid));
@@ -226,8 +235,8 @@ function getChatState(chatKey) {
     activeChats.get(chatKey) || {
       history: [],
       updatedAt: Date.now(),
-      recentProjectId: null,
-      recentProjectAt: 0
+      recentLeadId: null,
+      recentLeadAt: 0
     }
   );
 }
@@ -301,7 +310,7 @@ function extractIncomingContent(msg) {
 }
 
 function isPlaceholder(val) {
-  const s = String(val || '').trim().toLowerCase();
+  const s = normalizeMatchText(val);
   if (!s) return true;
   return [
     'n/a',
@@ -313,6 +322,9 @@ function isPlaceholder(val) {
     'sin definir',
     'desconocido',
     'oculto',
+    'cliente',
+    'un cliente',
+    'usuario',
     'null',
     '-'
   ].includes(s);
@@ -322,6 +334,22 @@ function isValidClientPhone(val) {
   if (isPlaceholder(val)) return false;
   const digits = String(val || '').replace(/[^0-9]/g, '');
   return digits.length >= 7 && digits.length <= 13;
+}
+
+/**
+ * Comprueba que el nombre de contacto realmente haya aparecido en lo que escribió el cliente
+ * (y no sea una copia inventada o el nombre del negocio).
+ */
+function wasNameMentionedByClient(contactName, userMessagesText, empresa) {
+  const normName = normalizeMatchText(contactName);
+  if (!normName || isPlaceholder(normName)) return false;
+  const normEmpresa = normalizeMatchText(empresa);
+  if (normEmpresa && normName === normEmpresa) return false;
+
+  const normCorpus = normalizeMatchText(userMessagesText);
+  const tokens = normName.split(/\s+/).filter((w) => w.length >= 2);
+  if (tokens.length === 0) return false;
+  return tokens.some((tok) => normCorpus.includes(tok));
 }
 
 function sanitizeReply(text, fallback = '¿En qué podemos servirle?') {
@@ -366,7 +394,7 @@ async function processBufferedMessages(chatKey) {
 
   pendingBuffers.delete(chatKey);
   const combinedText = buffer.items.join('\n').trim();
-  const pushName = buffer.pushName || 'un cliente';
+  const pushName = buffer.pushName || 'Cliente';
   const { replyJid, fallbackReplyJid, safePhone, hiddenPhone } = buffer;
   if (!combinedText) return;
 
@@ -404,21 +432,24 @@ async function processBufferedMessages(chatKey) {
     }
 
     const chatState = getChatState(chatKey);
-    const hasRecentOrder = Boolean(
-      chatState.recentProjectId &&
-        Date.now() - chatState.recentProjectAt < RECENT_ORDER_WINDOW_MS
+    const hasRecentLead = Boolean(
+      chatState.recentLeadId &&
+        Date.now() - chatState.recentLeadAt < RECENT_ORDER_WINDOW_MS
     );
 
+    const formattedKnownPhone = !hiddenPhone ? normalizePhoneVE(safePhone) || safePhone : '';
+
+    // Importante: NO enviamos pushName al prompt para que la IA SIEMPRE pida el nombre real de la persona
     let dynamicPrompt = SYSTEM_PROMPT;
     dynamicPrompt += `\n\nDATOS DEL CHAT ACTUAL:`;
     dynamicPrompt += `\n- Es primer mensaje del chat: ${chatState.history.length === 0 ? 'SÍ' : 'NO'}`;
-    dynamicPrompt += `\n- Nombre de perfil WhatsApp: ${pushName}`;
+    dynamicPrompt += `\n- Nombre de la persona: DESCONOCIDO hasta que el cliente lo diga explícitamente en el chat (NO inventes ni uses el nombre del negocio como nombre de persona).`;
     dynamicPrompt += hiddenPhone
-      ? `\n- Teléfono del chat: OCULTO POR META (OBLIGATORIO pedir su número de teléfono real antes de registrar un pedido nuevo).`
-      : `\n- Teléfono del chat YA CONOCIDO: ${safePhone} (NO lo pidas de nuevo).`;
+      ? `\n- Teléfono del chat: OCULTO POR PRIVACIDAD DE WHATSAPP (OBLIGATORIO pedir su número de teléfono antes de registrar la solicitud; si dice "es este mismo número", explica brevemente que por privacidad de WhatsApp el sistema no puede leerlo automáticamente y pídele que lo escriba).`
+      : `\n- Teléfono del chat YA CONOCIDO Y VERIFICADO: ${formattedKnownPhone} (NO hace falta pedirlo, úsalo en cliente_telefono).`;
 
-    if (hasRecentOrder) {
-      dynamicPrompt += `\n- AVISO IMPORTANTE: Este cliente ACABA de registrar un pedido en esta conversación. Si envía detalles extra, usa Caso 6 ("agregar_detalle") y NO crees un proyecto duplicado salvo que pida explícitamente un segundo trabajo diferente.`;
+    if (hasRecentLead) {
+      dynamicPrompt += `\n- AVISO IMPORTANTE: Este cliente ACABA de registrar una solicitud en esta conversación. Si envía detalles extra, usa Caso 6 ("agregar_detalle") y NO crees una solicitud duplicada salvo que pida explícitamente un segundo trabajo diferente.`;
     }
 
     if (clientProjects.length > 0) {
@@ -451,7 +482,7 @@ async function processBufferedMessages(chatKey) {
       await sendBotReply(replyJid, fallbackReplyJid, replyText);
       humanPausedChats.set(chatKey, Date.now() + HUMAN_PAUSE_MS);
 
-      const displayPhone = hiddenPhone ? '(Número oculto por Meta)' : safePhone;
+      const displayPhone = hiddenPhone ? '(Número oculto por WhatsApp)' : formattedKnownPhone;
       await notifyRoles({
         roles: ['director_comercial', 'direccion_general'],
         pushTitle: '🚨 Atención Comercial Requerida',
@@ -461,20 +492,20 @@ async function processBufferedMessages(chatKey) {
       return;
     }
 
-    if (classification.tipo === 'agregar_detalle' && hasRecentOrder) {
+    if (classification.tipo === 'agregar_detalle' && hasRecentLead) {
       const extraNote = String(classification.detalle || combinedText).trim();
-      const { data: existingProj } = await supabase
-        .from('proyectos')
+      const { data: existingLead } = await supabase
+        .from('leads')
         .select('id, notas')
-        .eq('id', chatState.recentProjectId)
+        .eq('id', chatState.recentLeadId)
         .maybeSingle();
 
-      if (existingProj) {
-        const mergedNotes = `${existingProj.notas || ''}\n• Detalle adicional (WhatsApp): ${extraNote}`.trim();
+      if (existingLead) {
+        const mergedNotes = `${existingLead.notas || ''}\n• Detalle adicional (WhatsApp): ${extraNote}`.trim();
         await supabase
-          .from('proyectos')
-          .update({ notas: mergedNotes, fecha_ultima_actualizacion: new Date().toISOString() })
-          .eq('id', existingProj.id);
+          .from('leads')
+          .update({ notas: mergedNotes, updated_at: new Date().toISOString() })
+          .eq('id', existingLead.id);
       }
 
       const replyText = sanitizeReply(
@@ -486,85 +517,98 @@ async function processBufferedMessages(chatKey) {
       return;
     }
 
-    if (classification.tipo === 'proyecto_listo') {
+    if (classification.tipo === 'lead_listo' || classification.tipo === 'proyecto_listo') {
       const titulo = String(classification.titulo || '').trim();
       const empresa = String(classification.empresa || '').trim();
       const contacto = String(classification.nombre_cliente || '').trim();
       const rawCliPhone = String(classification.cliente_telefono || '').trim();
       const telefonoFinal = isValidClientPhone(rawCliPhone)
-        ? rawCliPhone
+        ? (normalizePhoneVE(rawCliPhone) || rawCliPhone)
         : !hiddenPhone && isValidClientPhone(safePhone)
-        ? safePhone
+        ? (normalizePhoneVE(safePhone) || safePhone)
         : '';
+
+      const allUserText = [
+        ...chatState.history
+          .filter((h) => h.role === 'user')
+          .map((h) => h.parts?.[0]?.text || ''),
+        combinedText
+      ].join(' ');
+
+      const hasRealName = wasNameMentionedByClient(contacto, allUserText, empresa);
 
       const missing = [];
       if (isPlaceholder(titulo)) missing.push('el trabajo que necesita');
-      if (isPlaceholder(empresa)) missing.push('el nombre de la empresa o negocio');
-      if (isPlaceholder(contacto)) missing.push('su nombre');
+      if (isPlaceholder(empresa)) missing.push('el nombre de su negocio o empresa');
+      if (!hasRealName) missing.push('su nombre');
       if (!telefonoFinal) missing.push('un número de teléfono de contacto');
 
       if (missing.length > 0) {
-        const askText = `Para registrar su solicitud, ¿me indica por favor ${missing.join(' y ')}?`;
+        const privacyHint =
+          !telefonoFinal && hiddenPhone
+            ? ' (por privacidad de WhatsApp nuestro sistema no puede leer su número automáticamente)'
+            : '';
+        const askText = `Para registrar su solicitud, ¿me indica por favor ${missing.join(' y ')}${privacyHint}?`;
         appendToHistory(chatKey, 'model', askText);
         await sendBotReply(replyJid, fallbackReplyJid, askText);
         return;
       }
 
-      const confirmText = '¡Listo! Registramos su solicitud y un asesor comercial le contactará pronto.';
-      await sendBotReply(replyJid, fallbackReplyJid, confirmText);
-
-      const lideres = await getProfilesByRoles([
-        'director_comercial',
-        'gerente_operaciones',
-        'asistente_operaciones'
-      ]);
-
-      const encargadosDefault = lideres.map((l) => ({
-        id: l.id,
-        user_id: l.id,
-        nombre: l.nombre,
-        rol: l.cargo,
-        email: l.email,
-        telefono: l.telefono
-      }));
-
       const nowIso = new Date().toISOString();
-      const notasFinales = `${String(classification.notas || '').trim()}\n\n[WJID:${safePhone || chatKey}]`.trim();
+      const notasFinales = String(classification.notas || combinedText).trim();
 
-      const { data: createdProj, error: insertErr } = await supabase
-        .from('proyectos')
+      // Guardar PRIMERO en public.leads (NUNCA crear proyectos automáticamente desde WhatsApp)
+      const { data: createdLead, error: insertErr } = await supabase
+        .from('leads')
         .insert([
           {
             titulo,
-            cliente_nombre: contacto || pushName,
+            cliente_nombre: contacto,
             cliente_empresa: empresa,
             cliente_telefono: telefonoFinal,
             notas: notasFinales,
-            estado: classification.estado || 'Levantamiento Técnico',
-            orden: 0,
-            materiales: [],
-            fecha_entrega: null,
-            fecha_creacion: nowIso,
-            fecha_ultimo_movimiento: nowIso,
-            fecha_ultima_actualizacion: nowIso,
-            encargados: encargadosDefault
+            fuente: 'whatsapp',
+            estado: 'nuevo',
+            whatsapp_jid: chatKey,
+            created_at: nowIso,
+            updated_at: nowIso
           }
         ])
-        .select('id')
+        .select('id, titulo, cliente_empresa, cliente_nombre, cliente_telefono')
         .single();
 
       if (insertErr) {
-        console.error('[BOT] Error guardando proyecto desde WhatsApp:', insertErr.message);
+        botDiagnostics.lastError = `Error guardando lead: ${insertErr.message}`;
+        console.error('[BOT] Error guardando lead en Supabase:', insertErr.message);
+        // Avisar al equipo comercial aunque falte la tabla leads para nunca perder un cliente
+        await notifyRoles({
+          roles: ['director_comercial', 'direccion_general', 'gerente_operaciones'],
+          pushTitle: '📩 Solicitud WhatsApp (revisar)',
+          pushBody: `${empresa} (${contacto} · ${telefonoFinal}): ${titulo}`,
+          waText: `📩 *Nueva Solicitud de Cliente (WhatsApp)*\n*Trabajo:* ${titulo}\n*Empresa:* ${empresa}\n*Contacto:* ${contacto}\n*Teléfono:* ${telefonoFinal}\n*Detalle:* ${notasFinales}`
+        });
       } else {
-        console.log('[BOT] Proyecto creado desde WhatsApp:', titulo);
+        botDiagnostics.lastLeadSavedAt = nowIso;
+        console.log('[BOT] Lead guardado desde WhatsApp:', createdLead.id, titulo);
+
+        await notifyRoles({
+          roles: ['director_comercial', 'direccion_general', 'gerente_operaciones'],
+          pushTitle: `📩 Nuevo Lead: ${empresa}`,
+          pushBody: `${contacto} (${telefonoFinal}) solicita: ${titulo}`,
+          waText: `📩 *Nuevo Lead por WhatsApp*\n*Trabajo:* ${titulo}\n*Empresa:* ${empresa}\n*Contacto:* ${contacto}\n*Teléfono:* ${telefonoFinal}\n*Detalle:* ${notasFinales}\n\n_Revísalo en la sección Leads de la app._`,
+          data: { type: 'leads', id: String(createdLead.id) }
+        });
       }
+
+      const confirmText = '¡Listo! Registramos su solicitud y un asesor comercial le contactará pronto.';
+      await sendBotReply(replyJid, fallbackReplyJid, confirmText);
 
       appendToHistory(
         chatKey,
         'model',
-        `${confirmText} [Pedido registrado: ${titulo} | Empresa: ${empresa} | Contacto: ${contacto} | Tel: ${telefonoFinal}]`,
-        createdProj?.id
-          ? { recentProjectId: createdProj.id, recentProjectAt: Date.now() }
+        `${confirmText} [Lead registrado: ${titulo} | Empresa: ${empresa} | Contacto: ${contacto} | Tel: ${telefonoFinal}]`,
+        createdLead?.id
+          ? { recentLeadId: createdLead.id, recentLeadAt: Date.now() }
           : {}
       );
       return;
@@ -682,7 +726,7 @@ export async function handleIncomingWhatsAppMessage(m) {
         const timer = setTimeout(() => processBufferedMessages(chatKey), DEBOUNCE_MS);
         pendingBuffers.set(chatKey, {
           items: [incomingContent],
-          pushName: msg.pushName || 'un cliente',
+          pushName: msg.pushName || 'Cliente',
           replyJid,
           fallbackReplyJid,
           safePhone,
