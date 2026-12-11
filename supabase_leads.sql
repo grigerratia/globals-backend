@@ -18,6 +18,21 @@ CREATE TABLE IF NOT EXISTS public.leads (
   updated_at timestamptz NOT NULL DEFAULT now()
 );
 
+-- Migración idempotente por si ya existía una tabla leads antigua
+ALTER TABLE public.leads
+  ADD COLUMN IF NOT EXISTS titulo text NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS cliente_nombre text NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS cliente_empresa text NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS cliente_telefono text NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS notas text DEFAULT '',
+  ADD COLUMN IF NOT EXISTS fuente text NOT NULL DEFAULT 'whatsapp',
+  ADD COLUMN IF NOT EXISTS estado text NOT NULL DEFAULT 'nuevo',
+  ADD COLUMN IF NOT EXISTS whatsapp_jid text DEFAULT '',
+  ADD COLUMN IF NOT EXISTS proyecto_id text,
+  ADD COLUMN IF NOT EXISTS levantamiento_id text,
+  ADD COLUMN IF NOT EXISTS pendiente_id text,
+  ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now();
+
 CREATE INDEX IF NOT EXISTS idx_leads_estado_created
   ON public.leads (estado, created_at DESC);
 
