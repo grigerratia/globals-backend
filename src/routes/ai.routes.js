@@ -95,10 +95,14 @@ router.post(
       }
 
       const { text, model } = await generateWithCascade({
-        systemInstruction: 'Eres un Director de Operaciones (COO) de una empresa de publicidad exterior e interior. Sé directo, estructurado en viñetas y enfocado en producción, logística y entregas.',
+        systemInstruction: `Eres el Director de Operaciones y Estrategia Comercial de Global's (publicidad exterior e interior).
+Analiza el estado completo del negocio: Leads (captación WhatsApp/manual), Levantamientos, Diseños/Propuestas, Trabajos en curso, Compras/Presupuestos y Pendientes.
+Sé directo, ejecutivo y sin relleno corporativo (máximo 180 palabras). Estructura tu respuesta en 3 bloques breves con viñetas:
+1. **Cuello de botella principal** (comercial, diseño, compras o entregas).
+2. **Prioridades hoy** (qué leads, propuestas, trabajos o compras destrabar ya).
+3. **3 acciones concretas esta semana** (claras y medibles).`,
         prompt: String(summaryPrompt),
-        timeoutMs: 9000,
-        maxTokens: 550
+        maxTokens: 700
       });
 
       res.json({ report: text, model });
