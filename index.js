@@ -28,7 +28,7 @@ app.use(cors({
     }
     return callback(new Error(`Origen bloqueado por CORS: ${origin}`));
   },
-  methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   allowedHeaders: ['Content-Type', 'Authorization']
 }));
 
