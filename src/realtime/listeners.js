@@ -737,19 +737,21 @@ async function handlePropuestaChange(payload) {
     cachePropuesta(newRec);
     if (!shouldProcess(`prop-ins-${newRec.id}`, 8000)) return;
 
-    const limiteTxt = newRec.fecha_limite ? `\n⏰ *Fecha límite:* ${formatDateTimeVE(newRec.fecha_limite)}` : '';
-    const prioTxt =
-      newRec.prioridad === 'urgente' || newRec.prioridad === 'alta'
-        ? `\n🔥 *Prioridad:* ${newRec.prioridad.toUpperCase()}`
-        : '';
+    const isUrgent = newRec.prioridad === 'urgente';
+    const limiteTxt = !isUrgent && newRec.fecha_limite ? `\n⏰ *Fecha límite:* ${formatDateTimeVE(newRec.fecha_limite)}` : '';
+    const urgentWaTxt = isUrgent ? `\n🚨 *Este diseño debe hacerse con carácter de urgencia.*` : '';
 
     if (newRec.disenador_id) {
       const designerProfiles = await getProfilesByIds([newRec.disenador_id]);
       await notifyProfiles({
         profiles: designerProfiles,
-        pushTitle: '🎨 Nuevo Encargo de Diseño',
-        pushBody: `Te asignaron "${newRec.titulo}" para ${newRec.cliente_empresa}.`,
-        waText: `🎨 *Nuevo Encargo de Diseño*\n*Propuesta:* ${newRec.titulo}\n*Cliente:* ${newRec.cliente_empresa}${prioTxt}${limiteTxt}\n\n_Entra a la app (Propuestas) para escuchar el audio, ver fotos y detalles._`,
+        pushTitle: isUrgent ? '🚨 Diseño URGENTE Asignado' : '🎨 Nuevo Encargo de Diseño',
+        pushBody: isUrgent
+          ? `Te asignaron "${newRec.titulo}" (${newRec.cliente_empresa}). Este diseño debe hacerse con carácter de urgencia.`
+          : `Te asignaron "${newRec.titulo}" para ${newRec.cliente_empresa}.${newRec.fecha_limite ? ` Límite: ${formatDateTimeVE(newRec.fecha_limite)}.` : ''}`,
+        waText: isUrgent
+          ? `🚨 *ENCARGO DE DISEÑO URGENTE*\n*Propuesta:* ${newRec.titulo}\n*Cliente:* ${newRec.cliente_empresa}${urgentWaTxt}\n\n_Entra a la app (Diseños) para escuchar el audio, ver fotos y detalles._`
+          : `🎨 *Nuevo Encargo de Diseño*\n*Propuesta:* ${newRec.titulo}\n*Cliente:* ${newRec.cliente_empresa}${limiteTxt}\n\n_Entra a la app (Diseños) para escuchar el audio, ver fotos y detalles._`,
         data: { type: 'propuesta', id: newRec.id }
       });
 
@@ -759,9 +761,11 @@ async function handlePropuestaChange(payload) {
       });
       await notifyProfiles({
         profiles: leadTargets,
-        pushTitle: '🎨 Nueva Propuesta Creada',
-        pushBody: `"${newRec.titulo}" (${newRec.cliente_empresa}) fue asignada a diseño.`,
-        waText: `🎨 *Nueva Propuesta Creada*\n*Propuesta:* ${newRec.titulo}\n*Cliente:* ${newRec.cliente_empresa}${prioTxt}${limiteTxt}`,
+        pushTitle: isUrgent ? '🚨 Nueva Propuesta URGENTE' : '🎨 Nueva Propuesta Creada',
+        pushBody: isUrgent
+          ? `"${newRec.titulo}" (${newRec.cliente_empresa}) fue asignada a diseño con carácter de urgencia.`
+          : `"${newRec.titulo}" (${newRec.cliente_empresa}) fue asignada a diseño.`,
+        waText: `${isUrgent ? '🚨 *Nueva Propuesta URGENTE*' : '🎨 *Nueva Propuesta Creada*'}\n*Propuesta:* ${newRec.titulo}\n*Cliente:* ${newRec.cliente_empresa}${urgentWaTxt}${limiteTxt}`,
         data: { type: 'propuesta', id: newRec.id }
       });
     } else {
@@ -772,9 +776,11 @@ async function handlePropuestaChange(payload) {
       });
       await notifyProfiles({
         profiles: unassignedTargets,
-        pushTitle: '🎨 Nueva Propuesta Sin Asignar',
-        pushBody: `"${newRec.titulo}" (${newRec.cliente_empresa}) espera asignación de diseñador.`,
-        waText: `🎨 *Nueva Propuesta Sin Asignar*\n*Propuesta:* ${newRec.titulo}\n*Cliente:* ${newRec.cliente_empresa}${prioTxt}${limiteTxt}\n\n_Entra a Propuestas para asignar un diseñador._`,
+        pushTitle: isUrgent ? '🚨 Propuesta URGENTE Sin Asignar' : '🎨 Nueva Propuesta Sin Asignar',
+        pushBody: isUrgent
+          ? `"${newRec.titulo}" (${newRec.cliente_empresa}) requiere asignación con carácter de urgencia.`
+          : `"${newRec.titulo}" (${newRec.cliente_empresa}) espera asignación de diseñador.`,
+        waText: `${isUrgent ? '🚨 *Propuesta URGENTE Sin Asignar*' : '🎨 *Nueva Propuesta Sin Asignar*'}\n*Propuesta:* ${newRec.titulo}\n*Cliente:* ${newRec.cliente_empresa}${urgentWaTxt}${limiteTxt}\n\n_Entra a Diseños para asignar un diseñador._`,
         data: { type: 'propuesta', id: newRec.id }
       });
     }
@@ -790,12 +796,17 @@ async function handlePropuestaChange(payload) {
       if (newRec.disenador_id) {
         const newDesigner = await getProfilesByIds([newRec.disenador_id]);
         const designerName = newDesigner[0]?.nombre || 'un diseñador';
-        const limiteTxt = newRec.fecha_limite ? `\n⏰ *Límite:* ${formatDateTimeVE(newRec.fecha_limite)}` : '';
+        const isUrgent = newRec.prioridad === 'urgente';
+        const limiteTxt = !isUrgent && newRec.fecha_limite ? `\n⏰ *Límite:* ${formatDateTimeVE(newRec.fecha_limite)}` : '';
         await notifyProfiles({
           profiles: newDesigner,
-          pushTitle: '🎨 Propuesta Asignada',
-          pushBody: `Te asignaron "${newRec.titulo}" (${newRec.cliente_empresa}).`,
-          waText: `🎨 *Propuesta Asignada*\nTe fue asignado el diseño *"${newRec.titulo}"* para *${newRec.cliente_empresa}*.${limiteTxt}\n\n_Revisa los detalles en Propuestas._`,
+          pushTitle: isUrgent ? '🚨 Diseño URGENTE Asignado' : '🎨 Propuesta Asignada',
+          pushBody: isUrgent
+            ? `Te asignaron "${newRec.titulo}" (${newRec.cliente_empresa}). Este diseño debe hacerse con carácter de urgencia.`
+            : `Te asignaron "${newRec.titulo}" (${newRec.cliente_empresa}).${newRec.fecha_limite ? ` Límite: ${formatDateTimeVE(newRec.fecha_limite)}.` : ''}`,
+          waText: isUrgent
+            ? `🚨 *DISEÑO URGENTE ASIGNADO*\nTe fue asignado el diseño *"${newRec.titulo}"* para *${newRec.cliente_empresa}*.\n🚨 *Este diseño debe hacerse con carácter de urgencia.*\n\n_Revisa los detalles en Diseños._`
+            : `🎨 *Propuesta Asignada*\nTe fue asignado el diseño *"${newRec.titulo}"* para *${newRec.cliente_empresa}*.${limiteTxt}\n\n_Revisa los detalles en Diseños._`,
           data: { type: 'propuesta', id: newRec.id }
         });
 
@@ -889,9 +900,18 @@ async function handlePropuestaChange(payload) {
 
     // 3) Edición de detalles clave (título, descripción, prioridad, fecha límite)
     const edits = [];
+    const becameUrgent = oldRec.prioridad !== 'urgente' && newRec.prioridad === 'urgente';
+    const removedUrgent = oldRec.prioridad === 'urgente' && newRec.prioridad !== 'urgente';
+
     if (oldRec.titulo && oldRec.titulo !== newRec.titulo) edits.push(`Título: "${newRec.titulo}"`);
-    if (oldRec.prioridad && oldRec.prioridad !== newRec.prioridad) edits.push(`Prioridad: ${String(newRec.prioridad).toUpperCase()}`);
-    if (oldRec.fecha_limite !== newRec.fecha_limite && newRec.fecha_limite) edits.push(`Fecha límite: ${formatDateTimeVE(newRec.fecha_limite)}`);
+    if (becameUrgent) {
+      edits.push('Este diseño ahora debe hacerse con carácter de urgencia');
+    } else if (removedUrgent) {
+      edits.push('Se cambió a prioridad normal');
+    }
+    if (newRec.prioridad !== 'urgente' && oldRec.fecha_limite !== newRec.fecha_limite && newRec.fecha_limite) {
+      edits.push(`Fecha límite: ${formatDateTimeVE(newRec.fecha_limite)}`);
+    }
     if (oldRec.descripcion !== undefined && oldRec.descripcion !== newRec.descripcion && newRec.descripcion) {
       edits.push('Se actualizó la descripción del encargo');
     }
@@ -903,9 +923,9 @@ async function handlePropuestaChange(payload) {
       const detail = edits.join(' · ');
       await notifyProfiles({
         profiles: targets,
-        pushTitle: `✏️ Propuesta Actualizada: ${newRec.titulo}`,
+        pushTitle: becameUrgent ? `🚨 Diseño URGENTE: ${newRec.titulo}` : `✏️ Propuesta Actualizada: ${newRec.titulo}`,
         pushBody: detail,
-        waText: `✏️ *Propuesta Actualizada*\n*Propuesta:* ${newRec.titulo} (${newRec.cliente_empresa})\n${edits.map((e) => `• ${e}`).join('\n')}`,
+        waText: `${becameUrgent ? '🚨 *Diseño Marcado con Carácter de Urgencia*' : '✏️ *Propuesta Actualizada*'}\n*Propuesta:* ${newRec.titulo} (${newRec.cliente_empresa})\n${edits.map((e) => `• ${e}`).join('\n')}`,
         data: { type: 'propuesta', id: newRec.id }
       });
     }

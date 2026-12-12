@@ -13,15 +13,20 @@ const ROLES_PHASE_KEYWORDS = {
 };
 
 export function startCronJobs() {
-  // 8:15 AM - Resumen diario unificado por persona: Proyectos + Pendientes (Push + WhatsApp)
+  // 8:15 AM - Resumen diario unificado por persona: Proyectos + Diseños + Pendientes (Push + WhatsApp)
   cron.schedule('15 8 * * *', async () => {
-    console.log('[CRON 8:15AM] Ejecutando resumen diario (proyectos + pendientes)...');
+    console.log('[CRON 8:15AM] Ejecutando resumen diario (proyectos + diseños + pendientes)...');
     try {
-      const [proyRes, pendRes] = await Promise.all([
+      const [proyRes, propRes, pendRes] = await Promise.all([
         supabase
           .from('proyectos')
           .select('*')
           .not('estado', 'in', '("Entregado y Cerrado","Entregado y cerrado","Archivado","Cancelado","Cancelado_Oculto")'),
+        supabase
+          .from('propuestas_diseno')
+          .select('id, titulo, cliente_empresa, disenador_id, prioridad, fecha_limite, estado')
+          .in('estado', ['en_diseno', 'cambios_solicitados'])
+          .not('disenador_id', 'is', null),
         supabase
           .from('pendientes')
           .select('id, user_id, responsable_id, titulo, fecha_limite')
@@ -30,13 +35,17 @@ export function startCronJobs() {
       ]);
 
       const proyectos = proyRes.error ? [] : proyRes.data || [];
+      const propuestas = propRes.error ? [] : propRes.data || [];
       const pendientes = pendRes.error ? [] : pendRes.data || [];
 
       if (pendRes.error) {
         console.warn('[CRON 8:15AM] No se pudieron leer pendientes:', pendRes.error.message);
       }
+      if (propRes.error) {
+        console.warn('[CRON 8:15AM] No se pudieron leer propuestas de diseño:', propRes.error.message);
+      }
 
-      if (!proyectos.length && !pendientes.length) return;
+      if (!proyectos.length && !propuestas.length && !pendientes.length) return;
 
       const hoyNorm = new Date();
       hoyNorm.setHours(0, 0, 0, 0);
@@ -56,12 +65,41 @@ export function startCronJobs() {
         }
       };
 
+      const formatLimitWithTime = (iso) => {
+        if (!iso) return '';
+        try {
+          const d = new Date(iso);
+          const dateStr = d.toLocaleDateString('es-VE', {
+            day: '2-digit',
+            month: 'short',
+            timeZone: 'America/Caracas'
+          });
+          const timeStr = d.toLocaleTimeString('es-VE', {
+            hour: '2-digit',
+            minute: '2-digit',
+            hour12: true,
+            timeZone: 'America/Caracas'
+          });
+          return `${dateStr} ${timeStr}`;
+        } catch {
+          return '';
+        }
+      };
+
       const allUserIds = new Set();
       for (const pry of proyectos) {
         for (const enc of pry.encargados || []) {
           const uid = enc.user_id || enc.id;
           if (uid) allUserIds.add(uid);
         }
+      }
+
+      const propuestasByDesigner = new Map();
+      for (const pr of propuestas) {
+        if (!pr.disenador_id) continue;
+        allUserIds.add(pr.disenador_id);
+        if (!propuestasByDesigner.has(pr.disenador_id)) propuestasByDesigner.set(pr.disenador_id, []);
+        propuestasByDesigner.get(pr.disenador_id).push(pr);
       }
 
       const pendientesByUser = new Map();
@@ -102,6 +140,19 @@ export function startCronJobs() {
           else activos.push(pry.titulo);
         }
 
+        const userPropuestas = propuestasByDesigner.get(profile.id) || [];
+        const disenosUrgentes = [];
+        const disenosNormales = [];
+        for (const pr of userPropuestas) {
+          const base = `${pr.cliente_empresa} — ${pr.titulo}`;
+          if (pr.prioridad === 'urgente') {
+            disenosUrgentes.push(`${base} (debe hacerse con carácter de urgencia)`);
+          } else {
+            const lim = formatLimitWithTime(pr.fecha_limite);
+            disenosNormales.push(lim ? `${base} (límite: ${lim})` : base);
+          }
+        }
+
         const userPendientes = pendientesByUser.get(profile.id) || [];
         const pendVencidos = [];
         const pendPronto = [];
@@ -121,10 +172,14 @@ export function startCronJobs() {
         }
 
         const hasProyectos = retrasados.length > 0 || atencion.length > 0 || activos.length > 0;
+        const hasDisenos = userPropuestas.length > 0;
         const hasPendientes = userPendientes.length > 0;
-        if (!hasProyectos && !hasPendientes) continue;
+        if (!hasProyectos && !hasDisenos && !hasPendientes) continue;
 
         const sections = [];
+        if (disenosUrgentes.length) sections.push(`🚨 *DISEÑOS CON CARÁCTER DE URGENCIA*:\n- ${disenosUrgentes.join('\n- ')}`);
+        if (disenosNormales.length) sections.push(`🎨 *DISEÑOS PENDIENTES*:\n- ${disenosNormales.join('\n- ')}`);
+
         if (retrasados.length) sections.push(`❌ *PROYECTOS RETRASADOS*:\n- ${retrasados.join('\n- ')}`);
         if (atencion.length) sections.push(`⚡ *PROYECTOS QUE REQUIEREN TU ATENCIÓN HOY*:\n- ${atencion.join('\n- ')}`);
         if (activos.length) sections.push(`✅ *OTROS PROYECTOS ACTIVOS*:\n- ${activos.join('\n- ')}`);
@@ -133,20 +188,20 @@ export function startCronJobs() {
         if (pendPronto.length) sections.push(`🟡 *PENDIENTES POR VENCER*:\n- ${pendPronto.join('\n- ')}`);
         if (pendNormales.length) sections.push(`📌 *PENDIENTES*:\n- ${pendNormales.join('\n- ')}`);
 
-        const intro = hasProyectos && hasPendientes
-          ? 'Aquí tienes tu resumen de proyectos y pendientes para hoy:'
-          : hasProyectos
-            ? 'Aquí tienes el resumen de tus proyectos:'
-            : 'Aquí tienes tus pendientes para hoy:';
+        const partsIntro = [];
+        if (hasDisenos) partsIntro.push('diseños');
+        if (hasProyectos) partsIntro.push('proyectos');
+        if (hasPendientes) partsIntro.push('pendientes');
+        const intro = `Aquí tienes tu resumen de ${partsIntro.join(', ')} para hoy:`;
 
         const resumen = `¡Buenos días, ${profile.nombre}! ☀️\n${intro}\n\n${sections.join('\n\n')}\n\n¡Que tengas un excelente día!`;
 
         await notifyProfiles({
           profiles: [profile],
-          pushTitle: 'Tu Resumen Diario 📋',
+          pushTitle: disenosUrgentes.length > 0 ? '🚨 Tu Resumen Diario (Diseño Urgente)' : 'Tu Resumen Diario 📋',
           pushBody: resumen,
           waText: resumen,
-          data: { type: hasPendientes && !hasProyectos ? 'pendientes' : 'resumen_diario' }
+          data: { type: hasDisenos && !hasProyectos ? 'propuestas' : hasPendientes && !hasProyectos ? 'pendientes' : 'resumen_diario' }
         });
       }
     } catch (err) {
