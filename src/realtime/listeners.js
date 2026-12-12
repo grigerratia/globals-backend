@@ -138,8 +138,14 @@ function cacheProject(rec) {
     cliente_empresa: rec.cliente_empresa,
     cliente_nombre: rec.cliente_nombre,
     encargados: rec.encargados || [],
-    encargados_materiales: rec.encargados_materiales,
-    encargados_diseno: rec.encargados_diseno
+    materiales: Array.isArray(rec.materiales) ? rec.materiales : [],
+    presupuesto_aprobado: Boolean(rec.presupuesto_aprobado),
+    diseno_aprobado_cliente: rec.diseno_aprobado_cliente,
+    diseno_terminado: Boolean(rec.diseno_terminado),
+    materiales_comprados: Boolean(rec.materiales_comprados),
+    fabricado_listo: Boolean(rec.fabricado_listo),
+    instalado: Boolean(rec.instalado),
+    pagado_completo: Boolean(rec.pagado_completo)
   });
 }
 
@@ -190,7 +196,7 @@ async function warmCaches() {
     const [proyRes, propRes, levRes, pendRes] = await Promise.all([
       supabase
         .from('proyectos')
-        .select('id, titulo, estado, cliente_empresa, cliente_nombre, encargados, encargados_materiales, encargados_diseno'),
+        .select('id, titulo, estado, cliente_empresa, cliente_nombre, encargados, materiales, presupuesto_aprobado, diseno_aprobado_cliente, diseno_terminado, materiales_comprados, fabricado_listo, instalado, pagado_completo'),
       supabase
         .from('propuestas_diseno')
         .select('id, titulo, cliente_empresa, estado, disenador_id, creado_por, prioridad, fecha_limite'),

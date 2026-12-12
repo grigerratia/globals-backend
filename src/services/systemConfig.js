@@ -264,5 +264,46 @@ export async function testConfiguredAiModels(overridePartial = null) {
     }
   }
 
+  if (env.groqApiKey) {
+    for (const id of cfg.groq_models) {
+      checks.push(
+        (async () => {
+          const t0 = Date.now();
+          try {
+            const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+              method: 'POST',
+              signal: AbortSignal.timeout(7000),
+              headers: {
+                Authorization: `Bearer ${env.groqApiKey}`,
+                'Content-Type': 'application/json'
+              },
+              body: JSON.stringify({
+                model: id,
+                messages: [{ role: 'user', content: 'Responde solo: ok' }],
+                max_tokens: 10
+              })
+            });
+            const d = await r.json().catch(() => ({}));
+            return {
+              id,
+              provider: 'groq',
+              ok: r.ok,
+              latencyMs: Date.now() - t0,
+              detail: r.ok ? 'Disponible' : (d?.error?.message || `HTTP ${r.status}`).slice(0, 110)
+            };
+          } catch (err) {
+            return {
+              id,
+              provider: 'groq',
+              ok: false,
+              latencyMs: Date.now() - t0,
+              detail: err.name === 'TimeoutError' ? 'Timeout (>7s)' : err.message
+            };
+          }
+        })()
+      );
+    }
+  }
+
   return Promise.all(checks);
 }

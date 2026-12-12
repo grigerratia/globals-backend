@@ -1,8 +1,10 @@
 import { Router } from 'express';
 import { supabase } from '../config/supabase.js';
+import { env } from '../config/env.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
 import { normalizePhoneVE } from '../utils/phone.js';
 import { notifyRoles } from '../services/notifications.js';
+import { isWhatsAppConnected } from '../services/whatsapp.js';
 import {
   getSystemConfig,
   updateSystemConfig,
@@ -212,6 +214,15 @@ router.delete(
       await supabase.from('levantamientos').update({ creado_por: null }).eq('creado_por', targetId);
       await supabase.from('designer_goals_config').update({ updated_by: null }).eq('updated_by', targetId);
 
+      // Tablas opcionales o recientes: desvincular sin fallar si alguna no existe aún
+      await Promise.allSettled([
+        supabase.from('pendientes').update({ responsable_id: null }).eq('responsable_id', targetId),
+        supabase.from('pendientes').delete().eq('user_id', targetId),
+        supabase.from('compras_generales').update({ creado_por: null }).eq('creado_por', targetId),
+        supabase.from('leads').update({ creado_por: null }).eq('creado_por', targetId),
+        supabase.from('app_config').update({ updated_by: null }).eq('updated_by', targetId)
+      ]);
+
       const { error: auditNullErr } = await supabase
         .from('audit_logs')
         .update({ usuario_id: null })
@@ -247,7 +258,15 @@ router.get('/system-config', requireAuth, async (req, res) => {
   }
   try {
     const config = await getSystemConfig({ forceRefresh: true });
-    return res.json({ config });
+    const services = {
+      geminiKeys: env.geminiKeys.length,
+      cohere: Boolean(env.cohereApiKey),
+      groq: Boolean(env.groqApiKey),
+      cloudinary: Boolean(env.cloudinaryCloudName && env.cloudinaryApiKey && env.cloudinaryApiSecret),
+      firebasePush: Boolean(env.firebaseServiceAccount),
+      whatsapp: isWhatsAppConnected()
+    };
+    return res.json({ config, services });
   } catch (err) {
     return res.status(500).json({ error: err.message });
   }
