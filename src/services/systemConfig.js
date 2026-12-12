@@ -28,7 +28,9 @@ export const DEFAULT_SYSTEM_CONFIG = {
   ai_timeout_seconds: 10,
   whatsapp_bot_activo: true,
   notificaciones_wa_activas: true,
-  notificaciones_push_activas: true
+  notificaciones_push_activas: true,
+  ui_font_size_default: 16,
+  ui_font_sizes_by_user: {}
 };
 
 let cachedConfig = null;
@@ -58,6 +60,27 @@ function sanitizeModelList(value, fallback) {
 function sanitizeModelId(value, fallback) {
   const clean = String(value || '').trim().replace(/^models\//i, '');
   return /^[a-zA-Z0-9._-]+$/.test(clean) ? clean : fallback;
+}
+
+function sanitizeFontSize(val, fallback = 16) {
+  const n = Number(val);
+  if (Number.isFinite(n) && n >= 12 && n <= 22) {
+    return Math.round(n);
+  }
+  return fallback;
+}
+
+function sanitizeUserFontMap(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const clean = {};
+  for (const [uid, size] of Object.entries(raw)) {
+    if (!uid || typeof uid !== 'string') continue;
+    const n = Number(size);
+    if (Number.isFinite(n) && n >= 12 && n <= 22) {
+      clean[uid] = Math.round(n);
+    }
+  }
+  return clean;
 }
 
 export function mergeWithDefaults(raw = {}) {
@@ -93,7 +116,12 @@ export function mergeWithDefaults(raw = {}) {
     notificaciones_push_activas:
       src.notificaciones_push_activas === undefined
         ? DEFAULT_SYSTEM_CONFIG.notificaciones_push_activas
-        : Boolean(src.notificaciones_push_activas)
+        : Boolean(src.notificaciones_push_activas),
+    ui_font_size_default: sanitizeFontSize(
+      src.ui_font_size_default,
+      DEFAULT_SYSTEM_CONFIG.ui_font_size_default
+    ),
+    ui_font_sizes_by_user: sanitizeUserFontMap(src.ui_font_sizes_by_user)
   };
 }
 

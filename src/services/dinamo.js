@@ -52,6 +52,49 @@ function getCaracasDateString(offsetDays = 0) {
   }).format(new Date(baseMs));
 }
 
+function getCaracasWeekdayName(offsetDays = 0) {
+  const baseMs = Date.now() + offsetDays * 86400000;
+  return new Intl.DateTimeFormat('es-VE', {
+    timeZone: 'America/Caracas',
+    weekday: 'long'
+  }).format(new Date(baseMs)).toLowerCase();
+}
+
+function buildCaracasCalendarReference() {
+  const todayStr = getCaracasDateString(0);
+  const todayMidnight = new Date(`${todayStr}T12:00:00-04:00`);
+  const jsDay = todayMidnight.getUTCDay(); // 0=Sun..6=Sat
+  const isoDow = jsDay === 0 ? 7 : jsDay; // 1=Mon..7=Sun
+
+  const next14 = [];
+  for (let i = 0; i <= 14; i++) {
+    const label = i === 0 ? 'HOY' : i === 1 ? 'MAÑANA' : getCaracasWeekdayName(i);
+    next14.push(`${label} (${getCaracasWeekdayName(i)}) = ${getCaracasDateString(i)}`);
+  }
+
+  // Lunes de la semana siguiente (si hoy es sábado 12, lunes siguiente = 14; si hoy es lunes 14, semana que viene = 21)
+  const daysToNextMonday = 8 - isoDow;
+  const nextWeekWed = getCaracasDateString(daysToNextMonday + 2);
+  const twoWeeksWed = getCaracasDateString(daysToNextMonday + 9);
+  const threeWeeksWed = getCaracasDateString(daysToNextMonday + 16);
+
+  // Primer miércoles del mes siguiente
+  const [y, m] = todayStr.split('-').map(Number);
+  const nextMonthDate = new Date(Date.UTC(m === 12 ? y + 1 : y, m === 12 ? 0 : m, 1, 16, 0, 0));
+  while (nextMonthDate.getUTCDay() !== 3) {
+    nextMonthDate.setUTCDate(nextMonthDate.getUTCDate() + 1);
+  }
+  const nextMonthWed = nextMonthDate.toISOString().slice(0, 10);
+
+  return `CALENDARIO EXACTO (America/Caracas, usa SIEMPRE estas fechas YYYY-MM-DD sin calcular mentalmente):
+- Próximos 15 días: ${next14.join(' | ')}
+- Fechas ambiguas sin día específico (regla obligatoria: usar MIÉRCOLES como día hábil de mitad de semana):
+  * "la semana que viene" / "próxima semana" -> ${nextWeekWed} (miércoles)
+  * "en dos semanas" / "dentro de dos semanas" -> ${twoWeeksWed} (miércoles)
+  * "en tres semanas" / "dentro de tres semanas" -> ${threeWeeksWed} (miércoles)
+  * "el mes que viene" / "próximo mes" -> ${nextMonthWed} (primer miércoles hábil del mes)`;
+}
+
 function parseCaracasDeadline(value, fallbackDays = null) {
   if (value === 'null' || value === '') return null;
   if (typeof value === 'string' && value.trim()) {
@@ -328,6 +371,7 @@ function buildSystemInstruction(user, snapshot) {
   });
 
   const hoyIso = getCaracasDateString(0);
+  const calendarRef = buildCaracasCalendarReference();
   const equipoPrompt = (snapshot.profiles || []).map((p) => ({
     id: p.id,
     nombre: p.nombre || p.email,
@@ -347,6 +391,8 @@ function buildSystemInstruction(user, snapshot) {
   return `Eres Dinamo, el asistente operativo por voz de Global's (publicidad exterior e interior).
 Usuario: ${user.nombre || user.email} (${user.cargo || user.rol}). Hoy: ${hoy} (${hoyIso}).
 
+${calendarRef}
+
 REGLAS:
 - Responde en español, breve y natural para voz (2-3 frases máximo salvo listados).
 - Devuelve ÚNICAMENTE un JSON válido con esta estructura exacta:
@@ -354,7 +400,11 @@ REGLAS:
   (Si no hay acciones que ejecutar, envía "tools": []).
 - Si el usuario ordena una o VARIAS acciones, agrega UN objeto { "name": "...", "args": { ... } } en el arreglo "tools" por cada acción a ejecutar.
 - Si preguntan qué diseñador está más libre o con menos carga, usa "carga_total" del arreglo Diseñadores.
-- En Pendientes: solo quien creó la tarea (es_creador: true) puede editarla o eliminarla; si se la asignaron a este usuario (es_creador: false), solo puede marcarla como completada.
+- EN PENDIENTES (MUY IMPORTANTE):
+  1. Si el usuario habla dirigiéndose directamente a una persona del Equipo (ej: "Kristian, hay que revisar...", "Oye Enrique, haz...", "Para María, llama a..."), identifica a esa persona en el arreglo Equipo, asígnala en responsable_id y responsable_nombre, y DEJA EL TÍTULO LIMPIO SIN EL NOMBRE NI SALUDO (ej: "Revisar valla de Agroruedas").
+  2. Si menciona un día concreto (ej: "el lunes que viene", "este jueves", "el viernes"), copia la fecha exacta YYYY-MM-DD del CALENDARIO EXACTO de arriba en fecha_limite.
+  3. Si menciona una fecha ambigua ("la semana que viene", "en dos semanas", "próximo mes"), usa obligatoriamente el MIÉRCOLES indicado en el CALENDARIO EXACTO de arriba en fecha_limite.
+  4. Solo quien creó la tarea (es_creador: true) puede editarla o eliminarla; si se la asignaron a este usuario (es_creador: false), solo puede marcarla como completada.
 
 HERRAMIENTAS:
 1. "mover_proyecto": { "proyecto_id": "uuid", "nuevo_estado": "columna", "motivo": string|null }

@@ -9,6 +9,7 @@ import {
   sendWhatsAppMessage
 } from '../services/whatsapp.js';
 import { getBotDiagnostics } from '../bot/whatsappBot.js';
+import { getSystemConfig } from '../services/systemConfig.js';
 import { toWhatsAppJid } from '../utils/phone.js';
 import {
   computeDesignerGoalsProgress,
@@ -25,6 +26,17 @@ router.get('/health', (_req, res) => {
 
 router.get('/api/ping', (_req, res) => {
   res.json({ status: 'ok', timestamp: new Date().toISOString() });
+});
+
+router.get('/api/ui-preferences', requireAuth, async (req, res) => {
+  try {
+    const cfg = await getSystemConfig();
+    const userOverride = cfg.ui_font_sizes_by_user?.[req.user.id];
+    const fontSizePx = userOverride || cfg.ui_font_size_default || 16;
+    return res.json({ fontSizePx });
+  } catch {
+    return res.json({ fontSizePx: 16 });
+  }
 });
 
 router.get('/api/metrics', requireAuth, requireRole('direccion_general'), (_req, res) => {

@@ -236,6 +236,7 @@ router.post('/transcribe', requireAuth, async (req, res) => {
         formData.append('file', new Blob([audioBuffer], { type: mimeType }), `audio.${ext}`);
         formData.append('model', cfg.groq_whisper_model || 'whisper-large-v3-turbo');
         formData.append('language', 'es');
+        formData.append('prompt', "Global's, pendiente, levantamiento, presupuesto, valla, corpóreo, rótulo, diseño, instalación, materiales.");
 
         const groqRes = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
           method: 'POST',
@@ -267,7 +268,9 @@ router.post('/transcribe', requireAuth, async (req, res) => {
             contents: [{
               parts: [
                 { inlineData: { mimeType, data: audioBase64 } },
-                { text: 'Transcribe el audio a texto exacto en español, sin comentarios adicionales.' }
+                {
+                  text: 'Transcribe exactamente en español lo que dice la persona, incluso si la voz suena baja o un poco alejada del micrófono. Contexto: empresa de publicidad exterior Global\'s (pendientes, levantamientos, vallas, corpóreos, diseños, presupuestos, fechas y nombres de empleados). Devuelve ÚNICAMENTE la transcripción literal limpia, sin comentarios ni comillas.'
+                }
               ]
             }]
           })
