@@ -150,6 +150,9 @@ function cacheLevantamiento(rec) {
     cliente_empresa: rec.cliente_empresa,
     tipo_trabajo: rec.tipo_trabajo,
     medidas: rec.medidas,
+    ubicacion: rec.ubicacion || null,
+    notas: rec.notas || null,
+    fotosCount: Array.isArray(rec.fotos) ? rec.fotos.length : 0,
     responsable_id: rec.responsable_id,
     responsable_nombre: rec.responsable_nombre,
     creado_por: rec.creado_por,
@@ -193,7 +196,7 @@ async function warmCaches() {
         .select('id, titulo, cliente_empresa, estado, disenador_id, creado_por, prioridad, fecha_limite'),
       supabase
         .from('levantamientos')
-        .select('id, cliente_empresa, tipo_trabajo, medidas, responsable_id, responsable_nombre, creado_por, estado'),
+        .select('id, cliente_empresa, tipo_trabajo, medidas, ubicacion, notas, fotos, responsable_id, responsable_nombre, creado_por, estado'),
       supabase
         .from('pendientes')
         .select('id, user_id, responsable_id, titulo, completado')
@@ -1154,11 +1157,18 @@ async function handleLevantamientoChange(payload) {
       });
     }
 
+    const prevFotosCount = typeof oldRec.fotosCount === 'number'
+      ? oldRec.fotosCount
+      : Array.isArray(oldRec.fotos)
+      ? oldRec.fotos.length
+      : null;
+    const nextFotosCount = Array.isArray(newRec.fotos) ? newRec.fotos.length : 0;
+
     const changedDetails =
-      oldRec.medidas !== newRec.medidas ||
-      oldRec.ubicacion !== newRec.ubicacion ||
-      oldRec.notas !== newRec.notas ||
-      (Array.isArray(newRec.fotos) && Array.isArray(oldRec.fotos) && newRec.fotos.length !== oldRec.fotos.length);
+      (oldRec.medidas || null) !== (newRec.medidas || null) ||
+      (oldRec.ubicacion || null) !== (newRec.ubicacion || null) ||
+      (oldRec.notas || null) !== (newRec.notas || null) ||
+      (prevFotosCount !== null && prevFotosCount !== nextFotosCount);
 
     if (changedDetails && shouldProcess(`lev-upd-${newRec.id}`, 8000)) {
       const targets = await resolveTargetProfiles({
