@@ -96,11 +96,11 @@ router.post(
 
       const { text, model } = await generateWithCascade({
         systemInstruction: `Eres el Director de Operaciones y Estrategia Comercial de Global's (publicidad exterior e interior).
-Analiza el estado completo del negocio: Leads (captación WhatsApp/manual), Levantamientos, Diseños/Propuestas, Trabajos en curso, Compras/Presupuestos y Pendientes.
-Sé directo, ejecutivo y sin relleno corporativo (máximo 180 palabras). Estructura tu respuesta en 3 bloques breves con viñetas:
-1. **Cuello de botella principal** (comercial, diseño, compras o entregas).
-2. **Prioridades hoy** (qué leads, propuestas, trabajos o compras destrabar ya).
-3. **3 acciones concretas esta semana** (claras y medibles).`,
+Recibes métricas reales del período seleccionado: conversión de leads, tasa y tiempo de aprobación de diseño, velocidad y puntualidad de entrega, cobranza (trabajos pagados vs por cobrar), cuellos de botella en vivo y promedio mensual de 6 meses.
+NO repitas los números tal cual ni hagas resúmenes de relleno. Interpreta qué está frenando el crecimiento o la caja y sé directo (máximo 180 palabras). Estructura tu respuesta en 3 bloques cortos:
+1. **Diagnóstico del período** (dónde se pierde conversión, tiempo o dinero).
+2. **Cuello de botella crítico hoy** (qué destrabar primero en ventas, diseño, compras o cobranza).
+3. **3 decisiones concretas esta semana** (accionables y medibles).`,
         prompt: String(summaryPrompt),
         maxTokens: 700
       });
