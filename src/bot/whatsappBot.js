@@ -1,5 +1,6 @@
+import { downloadMediaMessage } from '@whiskeysockets/baileys';
 import { supabase } from '../config/supabase.js';
-import { generateWithCascade, checkAiRateLimit, safeParseJson } from '../services/ai.js';
+import { generateWithCascade, checkAiRateLimit, safeParseJson, transcribeAudioBuffer } from '../services/ai.js';
 import { sendWhatsAppMessage, botSentMessageIds } from '../services/whatsapp.js';
 import { notifyRoles } from '../services/notifications.js';
 import { normalizePhoneDigits, normalizePhoneVE } from '../utils/phone.js';
@@ -26,9 +27,10 @@ PROHIBICIONES ESTRICTAS:
 7. PRIVACIDAD DE TELÉFONO: Si el teléfono del chat aparece OCULTO, es OBLIGATORIO pedirlo. Si el cliente responde "es este mismo número", "el mismo desde donde escribo" o similar, responde cordialmente: "Por políticas de privacidad de WhatsApp nuestro sistema no puede leer su número automáticamente; ¿podría escribirlo aquí por favor para que un asesor le contacte?"
 
 MANEJO DE CUALQUIER SITUACIÓN SIN CONFUNDIRTE:
-- Nota de voz sin texto ([AUDIO]): responde breve que por aquí solo lees texto y pídele que escriba en una línea lo que necesita.
-- Foto/PDF sin texto ([IMAGEN] o [DOCUMENTO]): confirma que lo recibiste y pide brevemente qué trabajo necesita, para qué negocio y su nombre.
-- Solicitud recién registrada + detalle extra del cliente: NO vuelvas a usar "lead_listo"; usa "agregar_detalle" para sumar la nota a la solicitud existente y confirma en 1 frase corta.
+- Nota de voz transcrita ([NOTA DE VOZ]): trátala exactamente como texto normal escrito por el cliente (ya está transcrita). Si llega [AUDIO sin texto] porque no se pudo transcribir, responde breve que no pudiste escuchar el audio y pídele que escriba en una línea lo que necesita.
+- Foto/PDF sin texto ([IMAGEN] o [DOCUMENTO]): confirma que lo recibiste (sin inventar medidas de la foto) y pide solo los datos que falten; si ya existe una solicitud registrada, usa "agregar_detalle" anotando que envió imagen/archivo de referencia por WhatsApp.
+- Ubicación ([UBICACIÓN]): confírmala y consérvala en las notas (o usa "agregar_detalle" si ya tiene una solicitud registrada).
+- Solicitud ya registrada (reciente o de días anteriores) + seguimiento o detalle extra del cliente: NO vuelvas a usar "lead_listo" ni vuelvas a pedir sus datos. Si pregunta cómo va su cotización, confirma breve que su solicitud está registrada y un asesor le contactará pronto. Si agrega un detalle, medida o foto, usa "agregar_detalle" para sumarlo a su solicitud existente. Solo usa "lead_listo" si pide explícitamente un trabajo NUEVO diferente (y en ese caso reutiliza su nombre, empresa y teléfono ya conocidos sin volver a pedirlos).
 - Reclamo, molestia, urgencia compleja o petición de hablar con un humano: usa "escalar" de inmediato.
 - Temas ajenos (empleo/CV, proveedores, alianzas o número equivocado): responde con cortesía en 1 frase sin ofrecer cotización; si es proveedor o propuesta comercial seria, usa "escalar".
 - Servicio que Global's NO realiza: indícalo amablemente en 1 frase mencionando que nos especializamos en publicidad exterior, avisos, corpóreos, señalética, rotulación y diseño.
@@ -79,8 +81,11 @@ const MAX_CHAT_HISTORY = 16;
 const CHAT_TTL_MS = 12 * 60 * 60 * 1000;
 const HUMAN_PAUSE_MS = 2 * 60 * 60 * 1000;
 const RECENT_ORDER_WINDOW_MS = 2 * 60 * 60 * 1000;
-const DEBOUNCE_MS = 5000;
+const PERSISTED_LEAD_LOOKBACK_DAYS = 30;
+const DEBOUNCE_MS = 6500;
 const MAX_MSG_AGE_SECONDS = 180;
+const MAX_AUDIO_BYTES = 5 * 1024 * 1024;
+const MAX_AUDIO_SECONDS = 180;
 
 // Caché de teléfonos internos (empleados activos) para que el bot NUNCA los atienda como clientes
 let internalPhonesCache = new Set();
@@ -268,6 +273,15 @@ function unwrapMessage(message) {
   return m || null;
 }
 
+function extractVcardSummary(vcard) {
+  const raw = String(vcard || '');
+  const fnMatch = raw.match(/FN[^:]*:(.+)/i);
+  const telMatch = raw.match(/TEL[^:]*:([+\d\s\-()]+)/i);
+  const name = fnMatch ? fnMatch[1].trim() : '';
+  const tel = telMatch ? telMatch[1].trim() : '';
+  return [name, tel].filter(Boolean).join(' · ');
+}
+
 function extractIncomingContent(msg) {
   const m = unwrapMessage(msg?.message);
   if (!m) return null;
@@ -294,19 +308,100 @@ function extractIncomingContent(msg) {
   ).trim();
 
   if (text) {
-    if (m.imageMessage) return `[IMAGEN con texto]: ${text}`;
-    if (m.documentMessage) return `[DOCUMENTO con texto]: ${text}`;
+    if (m.imageMessage) return `[IMAGEN enviada por WhatsApp con texto]: ${text}`;
+    if (m.documentMessage) return `[DOCUMENTO enviado por WhatsApp con texto]: ${text}`;
     return text;
   }
 
   if (m.audioMessage) return '[AUDIO sin texto]';
-  if (m.imageMessage) return '[IMAGEN sin texto]';
-  if (m.videoMessage) return '[VIDEO sin texto]';
-  if (m.documentMessage) return '[DOCUMENTO sin texto]';
-  if (m.locationMessage || m.liveLocationMessage) return '[UBICACIÓN enviada]';
-  if (m.contactMessage || m.contactsArrayMessage) return '[CONTACTO enviado]';
+  if (m.imageMessage) return '[IMAGEN enviada por WhatsApp sin texto]';
+  if (m.videoMessage) return '[VIDEO enviado por WhatsApp sin texto]';
+  if (m.documentMessage) return '[DOCUMENTO enviado por WhatsApp sin texto]';
+  if (m.locationMessage || m.liveLocationMessage) {
+    const loc = m.locationMessage || m.liveLocationMessage;
+    const lat = loc?.degreesLatitude;
+    const lng = loc?.degreesLongitude;
+    const place = [loc?.name, loc?.address].filter(Boolean).join(', ');
+    if (typeof lat === 'number' && typeof lng === 'number') {
+      const mapsUrl = `https://maps.google.com/?q=${lat},${lng}`;
+      return `[UBICACIÓN]: ${place ? `${place} ` : ''}${mapsUrl}`;
+    }
+    return '[UBICACIÓN enviada]';
+  }
+  if (m.contactMessage) {
+    const summary = extractVcardSummary(m.contactMessage.vcard) || m.contactMessage.displayName || '';
+    return summary ? `[CONTACTO compartido]: ${summary}` : '[CONTACTO enviado]';
+  }
+  if (m.contactsArrayMessage) {
+    const list = (m.contactsArrayMessage.contacts || [])
+      .map((c) => extractVcardSummary(c.vcard) || c.displayName)
+      .filter(Boolean)
+      .slice(0, 3)
+      .join('; ');
+    return list ? `[CONTACTOS compartidos]: ${list}` : '[CONTACTO enviado]';
+  }
 
   return null;
+}
+
+async function resolveIncomingContentWithMedia(msg) {
+  const m = unwrapMessage(msg?.message);
+  if (m?.audioMessage) {
+    const secs = Number(m.audioMessage.seconds || 0);
+    const fileLen = Number(m.audioMessage.fileLength?.low ?? m.audioMessage.fileLength ?? 0);
+    if (secs <= MAX_AUDIO_SECONDS && (fileLen === 0 || fileLen <= MAX_AUDIO_BYTES)) {
+      try {
+        const buffer = await downloadMediaMessage(msg, 'buffer', {});
+        if (buffer && buffer.length > 0 && buffer.length <= MAX_AUDIO_BYTES) {
+          const mimeType = m.audioMessage.mimetype || 'audio/ogg';
+          const result = await transcribeAudioBuffer({
+            audioBuffer: buffer,
+            mimeType,
+            promptHint: "Global's, valla, corpóreo, acrílico, lona, rótulo, letrero, diseño, presupuesto, Cumaná, nombre, negocio, teléfono."
+          });
+          if (result?.text) {
+            console.log(`[BOT] Nota de voz transcrita (${result.provider}): "${result.text.slice(0, 80)}"`);
+            return `[NOTA DE VOZ]: ${result.text}`;
+          }
+        }
+      } catch (err) {
+        console.warn('[BOT] No se pudo transcribir nota de voz:', err.message);
+      }
+    }
+    return '[AUDIO sin texto]';
+  }
+  return extractIncomingContent(msg);
+}
+
+/**
+ * Consulta en Supabase el lead más reciente de esta persona (por whatsapp_jid o teléfono)
+ * para mantener memoria real aunque pasen días o se reinicie el servidor.
+ */
+async function findRecentLeadForClient({ chatKey, safePhone, hiddenPhone }) {
+  try {
+    const sinceIso = new Date(Date.now() - PERSISTED_LEAD_LOOKBACK_DAYS * 86400000).toISOString();
+    const filters = [];
+    if (chatKey) filters.push(`whatsapp_jid.eq.${chatKey}`);
+    if (!hiddenPhone && safePhone && safePhone.length >= 7) {
+      const token = safePhone.length >= 10 ? safePhone.slice(-10) : safePhone;
+      filters.push(`cliente_telefono.ilike.%${token}%`);
+    }
+    if (filters.length === 0) return null;
+
+    const { data, error } = await supabase
+      .from('leads')
+      .select('id, titulo, cliente_nombre, cliente_empresa, cliente_telefono, notas, estado, levantamiento_id, proyecto_id, created_at')
+      .or(filters.join(','))
+      .gte('created_at', sinceIso)
+      .order('created_at', { ascending: false })
+      .limit(1);
+
+    if (error || !data || data.length === 0) return null;
+    return data[0];
+  } catch (err) {
+    console.warn('[BOT] No se pudo consultar leads previos:', err.message);
+    return null;
+  }
 }
 
 function isPlaceholder(val) {
@@ -418,37 +513,75 @@ async function processBufferedMessages(chatKey) {
       return;
     }
 
-    let clientProjects = [];
-    if (!hiddenPhone && safePhone.length >= 7) {
-      const matchToken = safePhone.length >= 10 ? safePhone.slice(-10) : safePhone;
-      const { data } = await supabase
-        .from('proyectos')
-        .select('id, titulo')
-        .or(`cliente_telefono.ilike.%${matchToken}%,notas.ilike.%${matchToken}%`)
-        .not('estado', 'in', '("Cancelado_Oculto","Archivado")')
-        .order('fecha_ultima_actualizacion', { ascending: false })
-        .limit(3);
-      clientProjects = data || [];
-    }
+    const [clientProjects, persistedLead] = await Promise.all([
+      (async () => {
+        if (!hiddenPhone && safePhone.length >= 7) {
+          const matchToken = safePhone.length >= 10 ? safePhone.slice(-10) : safePhone;
+          const { data } = await supabase
+            .from('proyectos')
+            .select('id, titulo')
+            .or(`cliente_telefono.ilike.%${matchToken}%,notas.ilike.%${matchToken}%`)
+            .not('estado', 'in', '("Cancelado_Oculto","Archivado")')
+            .order('fecha_ultima_actualizacion', { ascending: false })
+            .limit(3);
+          return data || [];
+        }
+        return [];
+      })(),
+      findRecentLeadForClient({ chatKey, safePhone, hiddenPhone })
+    ]);
 
     const chatState = getChatState(chatKey);
-    const hasRecentLead = Boolean(
+    const hasMemoryRecentLead = Boolean(
       chatState.recentLeadId &&
         Date.now() - chatState.recentLeadAt < RECENT_ORDER_WINDOW_MS
     );
+    const activeLeadId = chatState.recentLeadId || persistedLead?.id || null;
+    const hasKnownLead = hasMemoryRecentLead || Boolean(persistedLead);
 
-    const formattedKnownPhone = !hiddenPhone ? normalizePhoneVE(safePhone) || safePhone : '';
+    const formattedKnownPhone = !hiddenPhone
+      ? normalizePhoneVE(safePhone) || safePhone
+      : persistedLead?.cliente_telefono && isValidClientPhone(persistedLead.cliente_telefono)
+      ? persistedLead.cliente_telefono
+      : '';
+
+    const knownContactName =
+      persistedLead?.cliente_nombre && !isPlaceholder(persistedLead.cliente_nombre)
+        ? persistedLead.cliente_nombre
+        : '';
 
     // Importante: NO enviamos pushName al prompt para que la IA SIEMPRE pida el nombre real de la persona
     let dynamicPrompt = SYSTEM_PROMPT;
     dynamicPrompt += `\n\nDATOS DEL CHAT ACTUAL:`;
-    dynamicPrompt += `\n- Es primer mensaje del chat: ${chatState.history.length === 0 ? 'SÍ' : 'NO'}`;
-    dynamicPrompt += `\n- Nombre de la persona: DESCONOCIDO hasta que el cliente lo diga explícitamente en el chat (NO inventes ni uses el nombre del negocio como nombre de persona).`;
-    dynamicPrompt += hiddenPhone
-      ? `\n- Teléfono del chat: OCULTO POR PRIVACIDAD DE WHATSAPP (OBLIGATORIO pedir su número de teléfono antes de registrar la solicitud; si dice "es este mismo número", explica brevemente que por privacidad de WhatsApp el sistema no puede leerlo automáticamente y pídele que lo escriba).`
-      : `\n- Teléfono del chat YA CONOCIDO Y VERIFICADO: ${formattedKnownPhone} (NO hace falta pedirlo, úsalo en cliente_telefono).`;
+    dynamicPrompt += `\n- Es primer mensaje del chat: ${chatState.history.length === 0 && !persistedLead ? 'SÍ' : 'NO'}`;
+    dynamicPrompt += knownContactName
+      ? `\n- Nombre de la persona YA CONOCIDO de su solicitud anterior: ${knownContactName} (NO vuelvas a pedírselo; trátalo con naturalidad).`
+      : `\n- Nombre de la persona: DESCONOCIDO hasta que el cliente lo diga explícitamente en el chat (NO inventes ni uses el nombre del negocio como nombre de persona).`;
+    dynamicPrompt += formattedKnownPhone
+      ? `\n- Teléfono del chat YA CONOCIDO Y VERIFICADO: ${formattedKnownPhone} (NO hace falta pedirlo, úsalo en cliente_telefono).`
+      : `\n- Teléfono del chat: OCULTO POR PRIVACIDAD DE WHATSAPP (OBLIGATORIO pedir su número de teléfono antes de registrar la solicitud; si dice "es este mismo número", explica brevemente que por privacidad de WhatsApp el sistema no puede leerlo automáticamente y pídele que lo escriba).`;
 
-    if (hasRecentLead) {
+    if (persistedLead) {
+      const fechaLead = new Date(persistedLead.created_at).toLocaleDateString('es-VE', {
+        day: 'numeric',
+        month: 'short',
+        timeZone: 'America/Caracas'
+      });
+      const estadoDesc = persistedLead.proyecto_id
+        ? 'ya convertido en proyecto activo'
+        : persistedLead.levantamiento_id
+        ? 'con levantamiento técnico programado'
+        : persistedLead.estado === 'contactado'
+        ? 'ya atendido/contactado por un asesor'
+        : 'registrado y pendiente de contacto comercial';
+
+      dynamicPrompt += `\n- SOLICITUD PREVIA REGISTRADA EN BASE DE DATOS (${fechaLead}, ${estadoDesc}):`;
+      dynamicPrompt += `\n  * Trabajo: "${persistedLead.titulo}" | Empresa: "${persistedLead.cliente_empresa || 'Particular'}" | Contacto: "${persistedLead.cliente_nombre || ''}"`;
+      if (persistedLead.notas) {
+        dynamicPrompt += `\n  * Notas previas: "${String(persistedLead.notas).slice(0, 260)}"`;
+      }
+      dynamicPrompt += `\n  * REGLA: NO dupliques esta solicitud ni vuelvas a pedir sus datos. Si pregunta cómo va, confirma brevemente que ya está registrada y el asesor le responderá. Si envía detalles extra, medidas, ubicación o fotos sobre este mismo trabajo, usa Caso 6 ("agregar_detalle"). Solo usa "lead_listo" si pide explícitamente un trabajo NUEVO distinto.`;
+    } else if (hasMemoryRecentLead) {
       dynamicPrompt += `\n- AVISO IMPORTANTE: Este cliente ACABA de registrar una solicitud en esta conversación. Si envía detalles extra, usa Caso 6 ("agregar_detalle") y NO crees una solicitud duplicada salvo que pida explícitamente un segundo trabajo diferente.`;
     }
 
@@ -492,12 +625,12 @@ async function processBufferedMessages(chatKey) {
       return;
     }
 
-    if (classification.tipo === 'agregar_detalle' && hasRecentLead) {
+    if (classification.tipo === 'agregar_detalle' && hasKnownLead && activeLeadId) {
       const extraNote = String(classification.detalle || combinedText).trim();
       const { data: existingLead } = await supabase
         .from('leads')
         .select('id, notas')
-        .eq('id', chatState.recentLeadId)
+        .eq('id', activeLeadId)
         .maybeSingle();
 
       if (existingLead) {
@@ -512,18 +645,23 @@ async function processBufferedMessages(chatKey) {
         classification.respuesta,
         '¡Anotado! Sumamos ese detalle a su solicitud.'
       );
-      appendToHistory(chatKey, 'model', replyText);
+      appendToHistory(chatKey, 'model', replyText, {
+        recentLeadId: activeLeadId,
+        recentLeadAt: Date.now()
+      });
       await sendBotReply(replyJid, fallbackReplyJid, replyText);
       return;
     }
 
     if (classification.tipo === 'lead_listo' || classification.tipo === 'proyecto_listo') {
       const titulo = String(classification.titulo || '').trim();
-      const empresa = String(classification.empresa || '').trim();
-      const contacto = String(classification.nombre_cliente || '').trim();
+      const empresa = String(classification.empresa || persistedLead?.cliente_empresa || '').trim();
+      const contacto = String(classification.nombre_cliente || knownContactName || '').trim();
       const rawCliPhone = String(classification.cliente_telefono || '').trim();
       const telefonoFinal = isValidClientPhone(rawCliPhone)
         ? (normalizePhoneVE(rawCliPhone) || rawCliPhone)
+        : isValidClientPhone(formattedKnownPhone)
+        ? (normalizePhoneVE(formattedKnownPhone) || formattedKnownPhone)
         : !hiddenPhone && isValidClientPhone(safePhone)
         ? (normalizePhoneVE(safePhone) || safePhone)
         : '';
@@ -535,7 +673,9 @@ async function processBufferedMessages(chatKey) {
         combinedText
       ].join(' ');
 
-      const hasRealName = wasNameMentionedByClient(contacto, allUserText, empresa);
+      const hasRealName =
+        Boolean(knownContactName && normalizeMatchText(contacto) === normalizeMatchText(knownContactName)) ||
+        wasNameMentionedByClient(contacto, allUserText, empresa);
 
       const missing = [];
       if (isPlaceholder(titulo)) missing.push('el trabajo que necesita');
@@ -695,21 +835,23 @@ export async function handleIncomingWhatsAppMessage(m) {
         continue;
       }
 
-      // 3. Extraer texto o marcador de multimedia
-      const incomingContent = extractIncomingContent(msg);
-      if (!incomingContent) continue;
-
+      // 3. Si el chat está pausado por atención humana, registrar sin gastar cuota de transcripción ni IA
       const pauseUntil = humanPausedChats.get(chatKey);
       if (pauseUntil && Date.now() < pauseUntil) {
         botDiagnostics.lastSkippedReason = 'human_paused_2h';
-        appendToHistory(chatKey, 'user', incomingContent);
+        const lightContent = extractIncomingContent(msg);
+        if (lightContent) appendToHistory(chatKey, 'user', lightContent);
         continue;
       }
       if (pauseUntil) humanPausedChats.delete(chatKey);
 
+      // 4. Extraer texto, transcribir nota de voz si es audio, o marcador de multimedia
+      const incomingContent = await resolveIncomingContentWithMedia(msg);
+      if (!incomingContent) continue;
+
       console.log(`[BOT] Entrante de ${chatKey} (${msg.pushName || 'cliente'}, telOculto=${hiddenPhone}): "${incomingContent.slice(0, 80)}"`);
 
-      // 4. Agrupar ráfagas de mensajes consecutivos durante DEBOUNCE_MS para responder una sola vez
+      // 5. Agrupar ráfagas de mensajes consecutivos durante DEBOUNCE_MS para responder una sola vez
       const existing = pendingBuffers.get(chatKey);
       if (existing) {
         clearTimeout(existing.timer);

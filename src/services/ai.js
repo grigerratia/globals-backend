@@ -242,3 +242,84 @@ export function safeParseJson(raw, fallback = null) {
     return fallback;
   }
 }
+
+/**
+ * Transcribe un Buffer de audio en español usando Groq Whisper con fallback a Gemini Audio.
+ */
+export async function transcribeAudioBuffer({
+  audioBuffer,
+  mimeType = 'audio/ogg',
+  promptHint = "Global's, valla, corpóreo, acrílico, lona, rótulo, letrero, diseño, presupuesto, levantamiento, Cumaná."
+}) {
+  if (!audioBuffer || audioBuffer.length === 0) return null;
+  const cfg = await getSystemConfig();
+  const cleanMime = String(mimeType || 'audio/ogg').split(';')[0].trim() || 'audio/ogg';
+
+  if (env.groqApiKey) {
+    try {
+      const ext = cleanMime.includes('mp4') || cleanMime.includes('m4a')
+        ? 'm4a'
+        : cleanMime.includes('mpeg') || cleanMime.includes('mp3')
+        ? 'mp3'
+        : cleanMime.includes('webm')
+        ? 'webm'
+        : 'ogg';
+
+      const formData = new FormData();
+      formData.append('file', new Blob([audioBuffer], { type: cleanMime }), `audio.${ext}`);
+      formData.append('model', cfg.groq_whisper_model || 'whisper-large-v3-turbo');
+      formData.append('language', 'es');
+      formData.append('prompt', promptHint);
+
+      const groqRes = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+        method: 'POST',
+        signal: AbortSignal.timeout(12000),
+        headers: { Authorization: `Bearer ${env.groqApiKey}` },
+        body: formData
+      });
+
+      if (groqRes.ok) {
+        const groqData = await groqRes.json();
+        if (groqData?.text?.trim()) {
+          return { text: groqData.text.trim(), provider: 'groq' };
+        }
+      }
+    } catch (err) {
+      console.warn('[TRANSCRIBE] Falló Groq, intentando Gemini:', err.message);
+    }
+  }
+
+  const transcribeModel = cfg.gemini_transcribe_model || 'gemini-3.5-transcribe';
+  const audioBase64 = audioBuffer.toString('base64');
+  for (const apiKey of env.geminiKeys) {
+    try {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${transcribeModel}:generateContent?key=${apiKey}`;
+      const gemRes = await fetch(url, {
+        method: 'POST',
+        signal: AbortSignal.timeout(12000),
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{
+            parts: [
+              { inlineData: { mimeType: cleanMime, data: audioBase64 } },
+              {
+                text: `Transcribe exactamente en español lo que dice la persona, incluso si la voz suena baja o un poco alejada del micrófono. Contexto: ${promptHint} Devuelve ÚNICAMENTE la transcripción literal limpia, sin comentarios ni comillas.`
+              }
+            ]
+          }]
+        })
+      });
+
+      if (gemRes.status === 503) break;
+      if (gemRes.ok) {
+        const data = await gemRes.json();
+        const text = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+        if (text) return { text, provider: 'gemini' };
+      }
+    } catch {
+      continue;
+    }
+  }
+
+  return null;
+}
