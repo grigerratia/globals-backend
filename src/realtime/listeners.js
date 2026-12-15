@@ -670,7 +670,7 @@ async function handleCommentInsert(payload) {
 
   const { data: proyecto } = await supabase
     .from('proyectos')
-    .select('titulo, encargados, encargados_materiales, encargados_diseno')
+    .select('titulo, encargados')
     .eq('id', comment.proyecto_id)
     .single();
 

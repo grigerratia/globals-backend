@@ -13,7 +13,13 @@ import { getSystemConfig } from './systemConfig.js';
 const sessions = new Map();
 const SESSION_TTL_MS = 20 * 60 * 1000;
 const MAX_HISTORY = 10;
-const MODEL_TIMEOUT_MS = 12000;
+
+const CLOSED_PROJECT_STATES = new Set([
+  'entregado y cerrado',
+  'pagado y cerrado',
+  'entregado',
+  'cerrado'
+]);
 
 setInterval(() => {
   const now = Date.now();
@@ -72,13 +78,11 @@ function buildCaracasCalendarReference() {
     next14.push(`${label} (${getCaracasWeekdayName(i)}) = ${getCaracasDateString(i)}`);
   }
 
-  // Lunes de la semana siguiente (si hoy es sábado 12, lunes siguiente = 14; si hoy es lunes 14, semana que viene = 21)
   const daysToNextMonday = 8 - isoDow;
   const nextWeekWed = getCaracasDateString(daysToNextMonday + 2);
   const twoWeeksWed = getCaracasDateString(daysToNextMonday + 9);
   const threeWeeksWed = getCaracasDateString(daysToNextMonday + 16);
 
-  // Primer miércoles del mes siguiente
   const [y, m] = todayStr.split('-').map(Number);
   const nextMonthDate = new Date(Date.UTC(m === 12 ? y + 1 : y, m === 12 ? 0 : m, 1, 16, 0, 0));
   while (nextMonthDate.getUTCDay() !== 3) {
@@ -113,20 +117,40 @@ function parseCaracasDeadline(value, fallbackDays = null) {
       return new Date(`${clean}-04:00`).toISOString();
     }
     const d = new Date(clean);
-    if (!isNaN(d.getTime())) return d.toISOString();
+    if (!Number.isNaN(d.getTime())) return d.toISOString();
   }
   if (fallbackDays !== null && fallbackDays !== undefined) {
     const days = parseInt(fallbackDays, 10);
-    if (!isNaN(days) && days >= 0) {
+    if (!Number.isNaN(days) && days >= 0) {
       return new Date(`${getCaracasDateString(days)}T18:00:00-04:00`).toISOString();
     }
   }
   return null;
 }
 
+function parseDateOnly(value) {
+  if (value === null || value === 'null' || value === '') return null;
+  const clean = String(value || '').trim();
+  if (!clean) return null;
+  const norm = normalizeMatch(clean);
+  if (norm === 'hoy') return getCaracasDateString(0);
+  if (norm === 'manana') return getCaracasDateString(1);
+  if (/^\d{4}-\d{2}-\d{2}/.test(clean)) return clean.slice(0, 10);
+  const d = new Date(clean);
+  if (!Number.isNaN(d.getTime())) {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Caracas',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit'
+    }).format(d);
+  }
+  return null;
+}
+
 function findProfileInSnapshot(profiles = [], idArg = null, nameArg = null) {
   if (idArg) {
-    const byId = profiles.find((p) => String(p.id) === String(idArg));
+    const byId = profiles.find((p) => String(p.id) === String(idArg).trim());
     if (byId) return byId;
   }
   const needle = normalizeMatch(nameArg || idArg);
@@ -139,23 +163,67 @@ function findProfileInSnapshot(profiles = [], idArg = null, nameArg = null) {
   );
 }
 
+function findProyectoInSnapshot(proyectos = [], idArg = null, queryArg = null) {
+  if (idArg) {
+    const byId = proyectos.find((p) => String(p.id) === String(idArg).trim());
+    if (byId) return byId;
+  }
+  const needle = normalizeMatch(queryArg || idArg);
+  if (!needle) return null;
+  return (
+    proyectos.find((p) => normalizeMatch(p.titulo) === needle) ||
+    proyectos.find((p) => normalizeMatch(p.titulo).includes(needle)) ||
+    proyectos.find((p) => normalizeMatch(`${p.titulo} ${p.empresa} ${p.contacto}`).includes(needle)) ||
+    proyectos.find((p) => needle.includes(normalizeMatch(p.titulo)) && normalizeMatch(p.titulo).length >= 4) ||
+    null
+  );
+}
+
+function findPropuestaInSnapshot(propuestas = [], idArg = null, queryArg = null) {
+  if (idArg) {
+    const byId = propuestas.find((p) => String(p.id) === String(idArg).trim());
+    if (byId) return byId;
+  }
+  const needle = normalizeMatch(queryArg || idArg);
+  if (!needle) return null;
+  return (
+    propuestas.find((p) => normalizeMatch(p.titulo) === needle) ||
+    propuestas.find((p) => normalizeMatch(`${p.titulo} ${p.empresa}`).includes(needle)) ||
+    null
+  );
+}
+
 function findLevantamientoInSnapshot(levantamientos = [], idArg = null, queryArg = null) {
   if (idArg) {
-    const byId = levantamientos.find((l) => String(l.id) === String(idArg));
+    const byId = levantamientos.find((l) => String(l.id) === String(idArg).trim());
     if (byId) return byId;
   }
   const needle = normalizeMatch(queryArg || idArg);
   if (!needle) return null;
   return (
     levantamientos.find((l) =>
-      normalizeMatch(`${l.cliente_empresa || ''} ${l.tipo_trabajo || ''}`).includes(needle)
+      normalizeMatch(`${l.empresa || l.cliente_empresa || ''} ${l.trabajo || l.tipo_trabajo || ''}`).includes(needle)
+    ) || null
+  );
+}
+
+function findLeadInSnapshot(leads = [], idArg = null, queryArg = null) {
+  if (idArg) {
+    const byId = leads.find((l) => String(l.id) === String(idArg).trim());
+    if (byId) return byId;
+  }
+  const needle = normalizeMatch(queryArg || idArg);
+  if (!needle) return null;
+  return (
+    leads.find((l) =>
+      normalizeMatch(`${l.titulo || ''} ${l.empresa || ''} ${l.contacto || ''}`).includes(needle)
     ) || null
   );
 }
 
 function findPendienteInSnapshot(pendientes = [], idArg = null, titleArg = null) {
   if (idArg) {
-    const byId = pendientes.find((t) => String(t.id) === String(idArg));
+    const byId = pendientes.find((t) => String(t.id) === String(idArg).trim());
     if (byId) return byId;
   }
   const needle = normalizeMatch(titleArg || idArg);
@@ -164,6 +232,20 @@ function findPendienteInSnapshot(pendientes = [], idArg = null, titleArg = null)
     pendientes.find((t) => normalizeMatch(t.titulo) === needle) ||
     pendientes.find((t) => normalizeMatch(t.titulo).includes(needle)) ||
     pendientes.find((t) => needle.includes(normalizeMatch(t.titulo)) && normalizeMatch(t.titulo).length >= 4) ||
+    null
+  );
+}
+
+function findCompraGeneralInSnapshot(compras = [], idArg = null, nameArg = null) {
+  if (idArg) {
+    const byId = compras.find((c) => String(c.id) === String(idArg).trim());
+    if (byId) return byId;
+  }
+  const needle = normalizeMatch(nameArg || idArg);
+  if (!needle) return null;
+  return (
+    compras.find((c) => normalizeMatch(c.nombre) === needle) ||
+    compras.find((c) => normalizeMatch(c.nombre).includes(needle)) ||
     null
   );
 }
@@ -179,7 +261,6 @@ async function getDinamoRuntime() {
     ? (cfg.groq_models || []).map((id) => ({ id, provider: 'groq' }))
     : [];
 
-  // Intercalar los 2 primeros Gemini (menor demanda), luego Cohere (respaldo independiente) y el resto de Gemini/Groq
   const primaryGemini = geminiList.slice(0, 2);
   const secondaryGemini = geminiList.slice(2);
   return {
@@ -203,65 +284,102 @@ async function writeAudit(user, accion, detalles = {}) {
   }
 }
 
+function buildDefaultLeaders(profiles = []) {
+  return profiles
+    .filter((p) => ['director_comercial', 'gerente_operaciones', 'asistente_operaciones'].includes(p.rol))
+    .map((l) => ({
+      id: l.id,
+      user_id: l.id,
+      nombre: l.nombre,
+      rol: l.cargo,
+      email: l.email
+    }));
+}
+
 async function buildLiveSnapshot(user) {
   const t0 = Date.now();
-  const [colsRes, proysRes, propsRes, profsRes, levsRes, pendRes, goalsProgress] = await Promise.all([
-    supabase.from('columnas').select('nombre, orden').order('orden', { ascending: true }),
-    supabase
-      .from('proyectos')
-      .select(
-        'id, titulo, cliente_empresa, estado, fecha_entrega, fecha_ultima_actualizacion, materiales, encargados, encargados_diseno, levantamiento_fecha, pagado_completo'
-      )
-      .not('estado', 'in', '("Cancelado_Oculto","Archivado")')
-      .order('fecha_ultima_actualizacion', { ascending: false })
-      .limit(45),
-    supabase
-      .from('propuestas_diseno')
-      .select('id, titulo, cliente_empresa, estado, prioridad, fecha_limite, disenador_id')
-      .not('estado', 'in', '("convertido_proyecto","rechazado_cliente")')
-      .order('created_at', { ascending: false })
-      .limit(25),
-    supabase
-      .from('profiles')
-      .select('id, nombre, email, rol, cargo')
-      .eq('activo', true)
-      .neq('rol', 'pendiente'),
-    supabase
-      .from('levantamientos')
-      .select('id, cliente_empresa, tipo_trabajo, medidas, ubicacion, responsable_nombre, estado, created_at')
-      .order('created_at', { ascending: false })
-      .limit(20),
-    user?.id
-      ? supabase
-          .from('pendientes')
-          .select('id, user_id, responsable_id, responsable_nombre, creado_por_nombre, titulo, descripcion, fecha_limite, levantamiento_id, levantamiento_label, imagenes, completado')
-          .or(`user_id.eq.${user.id},responsable_id.eq.${user.id}`)
-          .order('completado', { ascending: true })
-          .order('fecha_limite', { ascending: true, nullsFirst: false })
-          .limit(35)
-      : Promise.resolve({ data: [], error: null }),
-    computeDesignerGoalsProgress().catch(() => null)
-  ]);
+  const [colsRes, proysRes, propsRes, profsRes, levsRes, leadsRes, comprasRes, pendRes, goalsProgress] =
+    await Promise.all([
+      supabase.from('columnas').select('nombre, orden').order('orden', { ascending: true }),
+      supabase
+        .from('proyectos')
+        .select(
+          'id, titulo, cliente_empresa, cliente_nombre, cliente_telefono, estado, fecha_creacion, fecha_entrega, fecha_instalacion, fecha_ultima_actualizacion, materiales, encargados, levantamiento_fecha, presupuesto_aprobado, diseno_aprobado_cliente, materiales_comprados, instalado, pagado_completo'
+        )
+        .not('estado', 'in', '("Cancelado_Oculto","Archivado")')
+        .order('fecha_ultima_actualizacion', { ascending: false })
+        .limit(100),
+      supabase
+        .from('propuestas_diseno')
+        .select('id, titulo, cliente_empresa, estado, prioridad, fecha_limite, disenador_id')
+        .not('estado', 'in', '("convertido_proyecto","rechazado_cliente")')
+        .order('created_at', { ascending: false })
+        .limit(40),
+      supabase
+        .from('profiles')
+        .select('id, nombre, email, telefono, rol, cargo')
+        .eq('activo', true)
+        .neq('rol', 'pendiente'),
+      supabase
+        .from('levantamientos')
+        .select('id, cliente_empresa, cliente_nombre, tipo_trabajo, medidas, ubicacion, responsable_nombre, estado, proyecto_id, propuesta_id, created_at')
+        .neq('estado', 'archivado')
+        .order('created_at', { ascending: false })
+        .limit(35),
+      supabase
+        .from('leads')
+        .select('id, titulo, cliente_empresa, cliente_nombre, cliente_telefono, notas, fuente, estado, levantamiento_id, pendiente_id, proyecto_id, created_at')
+        .order('created_at', { ascending: false })
+        .limit(30),
+      supabase
+        .from('compras_generales')
+        .select('id, nombre, comprado, created_at')
+        .eq('comprado', false)
+        .order('created_at', { ascending: false })
+        .limit(30),
+      user?.id
+        ? supabase
+            .from('pendientes')
+            .select('id, user_id, responsable_id, responsable_nombre, creado_por_nombre, titulo, descripcion, fecha_limite, levantamiento_id, levantamiento_label, imagenes, completado')
+            .or(`user_id.eq.${user.id},responsable_id.eq.${user.id}`)
+            .order('completado', { ascending: true })
+            .order('fecha_limite', { ascending: true, nullsFirst: false })
+            .limit(45)
+        : Promise.resolve({ data: [], error: null }),
+      computeDesignerGoalsProgress().catch(() => null)
+    ]);
+
+  // Loguear explícitamente cualquier error de consulta para que nunca vuelva a pasar silencioso
+  if (colsRes.error) console.error('[DINAMO SNAPSHOT] columnas error:', colsRes.error.message);
+  if (proysRes.error) console.error('[DINAMO SNAPSHOT] proyectos error:', proysRes.error.message);
+  if (propsRes.error) console.error('[DINAMO SNAPSHOT] propuestas error:', propsRes.error.message);
+  if (profsRes.error) console.error('[DINAMO SNAPSHOT] profiles error:', profsRes.error.message);
+  if (levsRes.error) console.error('[DINAMO SNAPSHOT] levantamientos error:', levsRes.error.message);
+  if (leadsRes.error) console.error('[DINAMO SNAPSHOT] leads error:', leadsRes.error.message);
+  if (comprasRes.error) console.warn('[DINAMO SNAPSHOT] compras_generales:', comprasRes.error.message);
+  if (pendRes?.error) console.warn('[DINAMO SNAPSHOT] pendientes:', pendRes.error.message);
 
   const columnas = (colsRes.data || []).map((c) => c.nombre);
   const profiles = profsRes.data || [];
   const profMap = new Map(profiles.map((p) => [p.id, p]));
   const emailToId = new Map(profiles.filter((p) => p.email).map((p) => [p.email.toLowerCase(), p.id]));
   const now = Date.now();
+  const todayStr = getCaracasDateString(0);
 
   const proyCarga = {};
   const proyectos = (proysRes.data || []).map((p) => {
-    const dias = p.fecha_ultima_actualizacion
-      ? Math.max(0, Math.floor((now - new Date(p.fecha_ultima_actualizacion).getTime()) / 86400000))
-      : 0;
+    const refDate = p.fecha_ultima_actualizacion || p.fecha_creacion;
+    const dias = refDate ? Math.max(0, Math.floor((now - new Date(refDate).getTime()) / 86400000)) : 0;
 
-    const estLow = String(p.estado || '').toLowerCase();
-    if (!estLow.includes('cerrado') && !estLow.includes('cancelado') && !estLow.includes('archivado')) {
-      const disList = Array.isArray(p.encargados_diseno)
-        ? p.encargados_diseno
-        : (Array.isArray(p.encargados) ? p.encargados : []).filter(
-            (e) => e?.es_diseno || /diseñ|disen/i.test(e?.rol || '')
-          );
+    const estLow = String(p.estado || '').toLowerCase().trim();
+    const esCerrado = CLOSED_PROJECT_STATES.has(estLow);
+    const esCancelado = estLow.includes('cancelado');
+    const activo = !esCerrado && !esCancelado && estLow !== 'archivado';
+
+    if (activo) {
+      const disList = (Array.isArray(p.encargados) ? p.encargados : []).filter(
+        (e) => e?.es_diseno || /diseñ|disen/i.test(e?.rol || '')
+      );
       const seen = new Set();
       for (const d of disList) {
         const uid = d?.user_id || d?.id || (d?.email ? emailToId.get(d.email.toLowerCase()) : null);
@@ -272,16 +390,28 @@ async function buildLiveSnapshot(user) {
       }
     }
 
+    const entregaStr = p.fecha_entrega ? String(p.fecha_entrega).slice(0, 10) : null;
+    const vencido = Boolean(activo && entregaStr && entregaStr < todayStr);
+    const matsPend = (Array.isArray(p.materiales) ? p.materiales : [])
+      .filter((m) => m && !m.comprado)
+      .map((m) => (m.cantidad ? `${m.nombre} (${m.cantidad})` : m.nombre));
+
     return {
       id: p.id,
       titulo: p.titulo,
       empresa: p.cliente_empresa || '',
+      contacto: p.cliente_nombre || '',
       estado: p.estado,
-      dias,
-      entrega: p.fecha_entrega || null,
-      mat_pend: (p.materiales || []).filter((m) => !m.comprado).length,
-      levantamiento: Boolean(p.levantamiento_fecha),
-      pagado: Boolean(p.pagado_completo)
+      activo,
+      dias_sin_mov: dias,
+      entrega: entregaStr,
+      vencido,
+      instalacion: p.fecha_instalacion ? String(p.fecha_instalacion).slice(0, 10) : null,
+      mat_pend: matsPend.length,
+      materiales_por_comprar: matsPend.slice(0, 8),
+      presupuesto_aprobado: Boolean(p.presupuesto_aprobado),
+      pagado: Boolean(p.pagado_completo),
+      instalado: Boolean(p.instalado)
     };
   });
 
@@ -290,6 +420,12 @@ async function buildLiveSnapshot(user) {
     if (pr.disenador_id && ['por_asignar', 'en_diseno', 'cambios_solicitados', 'en_revision'].includes(pr.estado)) {
       propCarga[pr.disenador_id] = (propCarga[pr.disenador_id] || 0) + 1;
     }
+    const limiteStr = pr.fecha_limite ? String(pr.fecha_limite).slice(0, 10) : null;
+    const vencida = Boolean(
+      limiteStr &&
+        !['aprobado_interno', 'presentado_cliente'].includes(pr.estado) &&
+        new Date(pr.fecha_limite).getTime() < now
+    );
     return {
       id: pr.id,
       titulo: pr.titulo,
@@ -297,6 +433,7 @@ async function buildLiveSnapshot(user) {
       estado: pr.estado,
       prioridad: pr.prioridad,
       limite: pr.fecha_limite,
+      vencida,
       disenador: pr.disenador_id ? profMap.get(pr.disenador_id)?.nombre || 'Asignado' : 'Sin asignar'
     };
   });
@@ -319,11 +456,34 @@ async function buildLiveSnapshot(user) {
   const levantamientos = (levsRes.error ? [] : levsRes.data || []).map((lv) => ({
     id: lv.id,
     empresa: lv.cliente_empresa,
+    cliente_empresa: lv.cliente_empresa,
+    contacto: lv.cliente_nombre || '',
     trabajo: lv.tipo_trabajo || '',
+    tipo_trabajo: lv.tipo_trabajo || '',
     medidas: lv.medidas || '',
     ubicacion: lv.ubicacion || '',
     responsable: lv.responsable_nombre || '',
-    estado: lv.estado
+    estado: lv.estado,
+    proyecto_id: lv.proyecto_id || null,
+    propuesta_id: lv.propuesta_id || null
+  }));
+
+  const leads = (leadsRes.error ? [] : leadsRes.data || []).map((l) => ({
+    id: l.id,
+    titulo: l.titulo,
+    empresa: l.cliente_empresa || '',
+    contacto: l.cliente_nombre || '',
+    telefono: l.cliente_telefono || '',
+    estado: l.estado || 'nuevo',
+    fuente: l.fuente || 'whatsapp',
+    tiene_levantamiento: Boolean(l.levantamiento_id),
+    tiene_trabajo: Boolean(l.proyecto_id),
+    fecha: l.created_at ? String(l.created_at).slice(0, 10) : null
+  }));
+
+  const compras_generales = (comprasRes.error ? [] : comprasRes.data || []).map((c) => ({
+    id: c.id,
+    nombre: c.nombre
   }));
 
   const metas_diseno = goalsProgress
@@ -357,8 +517,34 @@ async function buildLiveSnapshot(user) {
     completado: Boolean(t.completado)
   }));
 
-  console.log(`[DINAMO] Snapshot listo en ${Date.now() - t0}ms (${proyectos.length} proy, ${propuestas.length} prop, ${levantamientos.length} lev, ${pendientes.length} pend)`);
-  return { columnas, proyectos, propuestas, levantamientos, pendientes, metas_diseno, disenadores, profiles };
+  const resumen = {
+    trabajos_activos: proyectos.filter((p) => p.activo).length,
+    trabajos_vencidos: proyectos.filter((p) => p.vencido).length,
+    trabajos_sin_mov_mas_3d: proyectos.filter((p) => p.activo && p.dias_sin_mov > 3).length,
+    trabajos_por_cobrar: proyectos.filter((p) => !p.pagado && (p.presupuesto_aprobado || !p.activo || p.instalado)).length,
+    leads_sin_contactar: leads.filter((l) => l.estado !== 'contactado').length,
+    disenos_activos: propuestas.length,
+    disenos_vencidos: propuestas.filter((pr) => pr.vencida).length,
+    compras_generales_pendientes: compras_generales.length,
+    pendientes_activos: pendientes.filter((t) => !t.completado).length
+  };
+
+  console.log(
+    `[DINAMO] Snapshot listo en ${Date.now() - t0}ms (${proyectos.length} proy [${resumen.trabajos_activos} act], ${propuestas.length} prop, ${leads.length} leads, ${levantamientos.length} lev, ${compras_generales.length} compras, ${pendientes.length} pend)`
+  );
+  return {
+    columnas,
+    proyectos,
+    propuestas,
+    leads,
+    levantamientos,
+    compras_generales,
+    pendientes,
+    metas_diseno,
+    disenadores,
+    profiles,
+    resumen
+  };
 }
 
 function buildSystemInstruction(user, snapshot) {
@@ -387,6 +573,15 @@ function buildSystemInstruction(user, snapshot) {
     es_creador: t.es_creador,
     completado: t.completado
   }));
+  const levantamientosPrompt = (snapshot.levantamientos || []).map((lv) => ({
+    id: lv.id,
+    empresa: lv.empresa,
+    trabajo: lv.trabajo,
+    medidas: lv.medidas,
+    ubicacion: lv.ubicacion,
+    responsable: lv.responsable,
+    estado: lv.estado
+  }));
 
   return `Eres Dinamo, el asistente operativo por voz de Global's (publicidad exterior e interior).
 Usuario: ${user.nombre || user.email} (${user.cargo || user.rol}). Hoy: ${hoy} (${hoyIso}).
@@ -394,47 +589,63 @@ Usuario: ${user.nombre || user.email} (${user.cargo || user.rol}). Hoy: ${hoy} (
 ${calendarRef}
 
 REGLAS:
-- Responde en español, breve y natural para voz (2-3 frases máximo salvo listados).
+- Responde en español, breve y natural para voz (2-4 frases salvo cuando el usuario pida listar trabajos, leads, compras o pendientes).
 - Devuelve ÚNICAMENTE un JSON válido con esta estructura exacta:
   { "reply": "Texto de respuesta", "tools": [{ "name": "nombre_herramienta", "args": { ... } }] }
-  (Si no hay acciones que ejecutar, envía "tools": []).
-- Si el usuario ordena una o VARIAS acciones, agrega UN objeto { "name": "...", "args": { ... } } en el arreglo "tools" por cada acción a ejecutar.
-- Si preguntan qué diseñador está más libre o con menos carga, usa "carga_total" del arreglo Diseñadores.
+  (Si es solo consulta, envía "tools": []).
+- Distingue siempre entre:
+  * "Trabajos / Proyectos" (arreglo Proyectos; los activos tienen activo: true; los vencidos tienen vencido: true o dias_sin_mov > 3).
+  * "Pendientes / Tareas" (arreglo Mis Pendientes; tareas personales o asignadas).
+  * "Leads" (solicitudes de clientes por WhatsApp o manuales).
+  * "Diseños / Propuestas" (arreglo Propuestas).
+  * "Compras" (materiales_por_comprar dentro de Proyectos + Compras Generales Global's).
+- Si preguntan por "proyectos pendientes", "trabajos pendientes" o "trabajos activos", responde con los elementos del arreglo Proyectos que tienen activo: true (nunca digas que no hay si Proyectos tiene datos).
+- Si preguntan por proyectos atrasados o pasados de tiempo, menciona tanto los que tienen vencido: true (fecha_entrega vencida) como los activos con más días sin movimiento (dias_sin_mov > 3).
+- NUNCA modifiques ni borres comentarios de otros usuarios ni cambies roles de usuarios.
+- Si preguntan qué diseñador está más libre, usa "carga_total" de Diseñadores.
 - EN PENDIENTES (MUY IMPORTANTE):
-  1. Si el usuario habla dirigiéndose directamente a una persona del Equipo (ej: "Kristian, hay que revisar...", "Oye Enrique, haz...", "Para María, llama a..."), identifica a esa persona en el arreglo Equipo, asígnala en responsable_id y responsable_nombre, y DEJA EL TÍTULO LIMPIO SIN EL NOMBRE NI SALUDO (ej: "Revisar valla de Agroruedas").
-  2. Si menciona un día concreto (ej: "el lunes que viene", "este jueves", "el viernes"), copia la fecha exacta YYYY-MM-DD del CALENDARIO EXACTO de arriba en fecha_limite.
-  3. Si menciona una fecha ambigua ("la semana que viene", "en dos semanas", "próximo mes"), usa obligatoriamente el MIÉRCOLES indicado en el CALENDARIO EXACTO de arriba en fecha_limite.
-  4. Solo quien creó la tarea (es_creador: true) puede editarla o eliminarla; si se la asignaron a este usuario (es_creador: false), solo puede marcarla como completada.
+  1. Si el usuario habla dirigiéndose a alguien del Equipo (ej: "Kristian, hay que revisar..."), asígnalo en responsable_id y responsable_nombre y DEJA EL TÍTULO LIMPIO SIN EL NOMBRE NI SALUDO.
+  2. Para días concretos usa la fecha YYYY-MM-DD exacta del CALENDARIO EXACTO.
+  3. Para fechas ambiguas ("la semana que viene", "en dos semanas", "próximo mes") usa el MIÉRCOLES del CALENDARIO EXACTO.
+  4. Solo el creador (es_creador: true) puede editar o eliminar un pendiente; el asignado solo puede marcarlo completado.
 
 HERRAMIENTAS:
-1. "mover_proyecto": { "proyecto_id": "uuid", "nuevo_estado": "columna", "motivo": string|null }
-2. "crear_proyecto": { "titulo": "Tipo - Empresa", "cliente_empresa": "string", "cliente_nombre": "string", "cliente_telefono": "string", "notas": "string", "estado": "columna", "fecha_entrega": "YYYY-MM-DD"|null, "dias_estimados": number }
-3. "agregar_comentario": { "proyecto_id": "uuid", "texto": "string" }
-4. "agregar_material": { "proyecto_id": "uuid", "nombre": "string", "cantidad": "string" }
-5. "actualizar_hito": { "proyecto_id": "uuid", "campo": "diseno_aprobado_cliente"|"pagado_completo"|"fecha_instalacion"|"presupuesto_aprobado"|"diseno_terminado"|"materiales_comprados"|"fabricado_listo"|"instalado", "valor": boolean|string }
-6. "crear_propuesta": { "cliente_empresa": "string", "titulo": "string", "descripcion": "string", "medidas": string|null, "disenador_id": "uuid"|null, "prioridad": "normal"|"alta"|"urgente", "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|null, "dias_limite": number|null }
-  - Si no mencionan fecha límite, envía "fecha_limite": null y "dias_limite": 2.
-7. "editar_propuesta": { "propuesta_id": "uuid", "titulo": string|null, "cliente_empresa": string|null, "descripcion": string|null, "prioridad": "baja"|"normal"|"alta"|"urgente"|null, "disenador_id": "uuid"|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|"null"|null }
-8. "crear_levantamiento": { "cliente_empresa": "string", "tipo_trabajo": string|null, "medidas": string|null, "ubicacion": string|null, "cliente_nombre": string|null, "cliente_telefono": string|null, "materiales_sugeridos": string|null, "notas": string|null, "responsable_id": "uuid"|null }
-9. "levantamiento_a_propuesta": { "levantamiento_id": "uuid", "disenador_id": "uuid"|null }
-10. "levantamiento_a_proyecto": { "levantamiento_id": "uuid", "columna_destino": string|null }
-11. "configurar_meta_diseno": { "meta_cantidad": number|null, "periodo_dias": number|null, "activo": boolean|null, "reiniciar_periodo": boolean }
-12. "enviar_reporte_metas": {}
-13. "crear_pendiente": { "titulo": "string", "descripcion": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|null, "dias_limite": number|null, "responsable_id": "uuid"|null, "responsable_nombre": string|null, "levantamiento_id": "uuid"|null, "levantamiento_cliente": string|null }
-  - Úsala cuando el usuario pida anotar, guardar, crear o asignar un pendiente o recordatorio. Si dice "hoy" usa dias_limite: 0; si dice "mañana" usa dias_limite: 1; si pide asignarlo a alguien, usa su id del arreglo Equipo en responsable_id (y/o su nombre en responsable_nombre); si menciona un levantamiento, enlaza levantamiento_id.
-14. "completar_pendiente": { "pendiente_id": "uuid"|null, "titulo": string|null, "completado": boolean }
-15. "editar_pendiente": { "pendiente_id": "uuid"|null, "titulo_actual": string|null, "titulo": string|null, "descripcion": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|"null"|null, "dias_limite": number|null, "responsable_id": "uuid"|"self"|null, "responsable_nombre": string|null, "levantamiento_id": "uuid"|"null"|null, "levantamiento_cliente": string|null }
-  - Solo funciona en pendientes con es_creador: true. Usa "null" en fecha_limite o levantamiento_id si el usuario pide quitarlos.
-16. "eliminar_pendiente": { "pendiente_id": "uuid"|null, "titulo": string|null }
-  - Solo funciona en pendientes con es_creador: true.
+1. "mover_proyecto": { "proyecto_id": "uuid"|null, "titulo": string|null, "nuevo_estado": "columna", "motivo": string|null }
+2. "crear_proyecto": { "titulo": "Tipo de trabajo - Empresa", "cliente_empresa": "string", "cliente_nombre": "string", "cliente_telefono": "string", "notas": "string", "estado": "columna", "fecha_entrega": "YYYY-MM-DD"|null }
+3. "editar_proyecto": { "proyecto_id": "uuid"|null, "titulo_actual": string|null, "titulo": string|null, "cliente_empresa": string|null, "cliente_nombre": string|null, "cliente_telefono": string|null, "notas": string|null, "fecha_entrega": "YYYY-MM-DD"|"null"|null, "fecha_instalacion": "YYYY-MM-DD"|"null"|null }
+4. "agregar_comentario": { "proyecto_id": "uuid"|null, "titulo": string|null, "texto": "string" }
+5. "agregar_material": { "proyecto_id": "uuid"|null, "titulo": string|null, "nombre": "string", "cantidad": "string" }
+6. "marcar_material_comprado": { "proyecto_id": "uuid"|null, "titulo": string|null, "material": "string", "comprado": boolean }
+7. "agregar_compra_general": { "nombre": "string" }
+8. "marcar_compra_general_comprada": { "compra_id": "uuid"|null, "nombre": string|null }
+9. "actualizar_hito": { "proyecto_id": "uuid"|null, "titulo": string|null, "campo": "presupuesto_aprobado"|"diseno_aprobado_cliente"|"diseno_terminado"|"materiales_comprados"|"fabricado_listo"|"instalado"|"pagado_completo"|"fecha_instalacion"|"fecha_entrega", "valor": boolean|string }
+10. "crear_propuesta": { "cliente_empresa": "string", "titulo": "string", "descripcion": "string", "medidas": string|null, "disenador_id": "uuid"|null, "disenador_nombre": string|null, "prioridad": "normal"|"alta"|"urgente", "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|null, "dias_limite": number|null }
+  - Si es urgente y no dan fecha, envía prioridad: "urgente", fecha_limite: null, dias_limite: null.
+11. "editar_propuesta": { "propuesta_id": "uuid"|null, "titulo_actual": string|null, "titulo": string|null, "cliente_empresa": string|null, "descripcion": string|null, "prioridad": "baja"|"normal"|"alta"|"urgente"|null, "disenador_id": "uuid"|null, "disenador_nombre": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|"null"|null }
+12. "crear_levantamiento": { "cliente_empresa": "string", "tipo_trabajo": string|null, "medidas": string|null, "ubicacion": string|null, "cliente_nombre": string|null, "cliente_telefono": string|null, "materiales_sugeridos": string|null, "notas": string|null, "responsable_id": "uuid"|null, "responsable_nombre": string|null }
+13. "levantamiento_a_propuesta": { "levantamiento_id": "uuid"|null, "cliente_empresa": string|null, "disenador_id": "uuid"|null, "disenador_nombre": string|null }
+14. "levantamiento_a_proyecto": { "levantamiento_id": "uuid"|null, "cliente_empresa": string|null, "columna_destino": string|null }
+15. "crear_lead": { "titulo": "string", "cliente_empresa": string|null, "cliente_nombre": string|null, "cliente_telefono": string|null, "notas": string|null }
+16. "actualizar_lead": { "lead_id": "uuid"|null, "query": string|null, "estado": "nuevo"|"contactado"|null, "notas": string|null }
+17. "lead_a_levantamiento": { "lead_id": "uuid"|null, "query": string|null }
+18. "lead_a_proyecto": { "lead_id": "uuid"|null, "query": string|null, "columna_destino": string|null }
+19. "configurar_meta_diseno": { "meta_cantidad": number|null, "periodo_dias": number|null, "activo": boolean|null, "reiniciar_periodo": boolean }
+20. "enviar_reporte_metas": {}
+21. "crear_pendiente": { "titulo": "string", "descripcion": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|null, "dias_limite": number|null, "responsable_id": "uuid"|null, "responsable_nombre": string|null, "levantamiento_id": "uuid"|null, "levantamiento_cliente": string|null }
+22. "completar_pendiente": { "pendiente_id": "uuid"|null, "titulo": string|null, "completado": boolean }
+23. "editar_pendiente": { "pendiente_id": "uuid"|null, "titulo_actual": string|null, "titulo": string|null, "descripcion": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|"null"|null, "dias_limite": number|null, "responsable_id": "uuid"|"self"|null, "responsable_nombre": string|null, "levantamiento_id": "uuid"|"null"|null, "levantamiento_cliente": string|null }
+24. "eliminar_pendiente": { "pendiente_id": "uuid"|null, "titulo": string|null }
 
 DATOS EN VIVO:
+- Resumen rápido: ${JSON.stringify(snapshot.resumen)}
 - Columnas: ${JSON.stringify(snapshot.columnas)}
-- Equipo (para asignar responsables): ${JSON.stringify(equipoPrompt)}
-- Diseñadores (con carga real): ${JSON.stringify(snapshot.disenadores)}
+- Equipo: ${JSON.stringify(equipoPrompt)}
+- Diseñadores (carga real): ${JSON.stringify(snapshot.disenadores)}
 - Metas de Diseño: ${JSON.stringify(snapshot.metas_diseno)}
+- Compras Generales Global's (${snapshot.compras_generales.length}): ${JSON.stringify(snapshot.compras_generales)}
+- Leads (${snapshot.leads.length}): ${JSON.stringify(snapshot.leads)}
 - Mis Pendientes (${pendientesPrompt.length}): ${JSON.stringify(pendientesPrompt)}
-- Levantamientos (${snapshot.levantamientos.length}): ${JSON.stringify(snapshot.levantamientos)}
+- Levantamientos (${levantamientosPrompt.length}): ${JSON.stringify(levantamientosPrompt)}
 - Proyectos (${snapshot.proyectos.length}): ${JSON.stringify(snapshot.proyectos)}
 - Propuestas (${snapshot.propuestas.length}): ${JSON.stringify(snapshot.propuestas)}`;
 }
@@ -566,132 +777,190 @@ async function executeTool(tool, user, snapshot) {
   console.log(`[DINAMO] Ejecutando tool "${name}"`, JSON.stringify(args));
 
   if (name === 'mover_proyecto') {
-    const { proyecto_id, nuevo_estado, motivo } = args;
-    const { data: pry, error } = await supabase
-      .from('proyectos')
-      .select('*')
-      .eq('id', proyecto_id)
-      .single();
+    const match = findProyectoInSnapshot(snapshot.proyectos, args.proyecto_id, args.titulo);
+    if (!match) return { reply: 'No encontré ese trabajo en el sistema.', mutated: false };
 
-    if (error || !pry) return { reply: 'No encontré ese proyecto en el tablero.', mutated: false };
+    const { data: pry, error } = await supabase.from('proyectos').select('*').eq('id', match.id).single();
+    if (error || !pry) return { reply: 'No encontré ese trabajo en la base de datos.', mutated: false };
 
-    const estados = snapshot.columnas.length > 0 ? [...snapshot.columnas] : [
-      'Levantamiento Técnico',
-      'Diseño y Aprobación',
-      'Logística y Materiales',
-      'En Fabricación',
-      'Instalación y Montaje',
-      'Entregado y Cerrado'
-    ];
+    const estados =
+      snapshot.columnas.length > 0
+        ? [...snapshot.columnas]
+        : [
+            'Levantamiento Técnico',
+            'Diseño y Aprobación',
+            'Logística y Materiales',
+            'En Fabricación',
+            'Instalación y Montaje',
+            'Entregado y Cerrado'
+          ];
     if (!estados.includes('Archivado')) estados.push('Archivado');
+    if (!estados.includes('Cancelado')) estados.push('Cancelado');
 
+    const destNorm = normalizeMatch(args.nuevo_estado);
     const destMatch =
-      estados.find((e) => e.toLowerCase() === String(nuevo_estado || '').toLowerCase()) ||
-      estados.find((e) => e.toLowerCase().includes(String(nuevo_estado || '').toLowerCase())) ||
-      nuevo_estado;
+      estados.find((e) => normalizeMatch(e) === destNorm) ||
+      estados.find((e) => normalizeMatch(e).includes(destNorm)) ||
+      args.nuevo_estado;
 
+    if (!destMatch) return { reply: 'Indícame a qué fase quieres mover el trabajo.', mutated: false };
     if (pry.estado === destMatch) {
-      return { reply: `El proyecto "${pry.titulo}" ya está en ${destMatch}.`, mutated: false };
+      return { reply: `El trabajo **${pry.titulo}** ya está en **${destMatch}**.`, mutated: false };
     }
 
     const updates = {
       estado: destMatch,
       fecha_ultima_actualizacion: new Date().toISOString(),
-      ...(motivo ? { motivo_cancelacion: motivo } : {})
+      ...(args.motivo ? { motivo_cancelacion: String(args.motivo).trim() } : {})
     };
 
     const { error: updErr } = await supabase.from('proyectos').update(updates).eq('id', pry.id);
     if (updErr) throw updErr;
 
-    await writeAudit(user, 'Movió proyecto de fase', {
+    await writeAudit(user, 'Movió proyecto de fase (Dinamo)', {
       proyecto_id: pry.id,
       titulo: pry.titulo,
       origen: pry.estado,
       nuevo_estado: destMatch,
-      motivo: motivo || null
+      motivo: args.motivo || null
     });
 
-    return {
-      reply: `Listo, moví **${pry.titulo}** a **${destMatch}**.`,
-      mutated: true
-    };
+    return { reply: `Listo, moví **${pry.titulo}** a **${destMatch}**.`, mutated: true };
   }
 
   if (name === 'crear_proyecto') {
     const estado = args.estado || snapshot.columnas[0] || 'Levantamiento Técnico';
     const notas = (args.notas || '').trim();
-
-    const lideres = snapshot.profiles.filter((p) =>
-      ['director_comercial', 'gerente_operaciones', 'asistente_operaciones'].includes(p.rol)
-    );
-    const encargados = lideres.map((l) => ({
-      id: l.id,
-      user_id: l.id,
-      nombre: l.nombre,
-      rol: l.cargo
-    }));
-
+    const encargados = buildDefaultLeaders(snapshot.profiles);
     const nowIso = new Date().toISOString();
+
     const { data: created, error } = await supabase
       .from('proyectos')
       .insert([
         {
-          titulo: args.titulo || `Proyecto - ${args.cliente_empresa || 'Nuevo'}`,
-          cliente_empresa: args.cliente_empresa || '',
-          cliente_nombre: args.cliente_nombre || '',
-          cliente_telefono: args.cliente_telefono || '',
+          titulo: String(args.titulo || `Trabajo - ${args.cliente_empresa || 'Nuevo'}`).trim(),
+          cliente_empresa: String(args.cliente_empresa || '').trim(),
+          cliente_nombre: String(args.cliente_nombre || '').trim(),
+          cliente_telefono: String(args.cliente_telefono || '').trim(),
           notas,
           estado,
-          fecha_entrega: args.fecha_entrega || null,
+          fecha_entrega: parseDateOnly(args.fecha_entrega),
           encargados,
+          materiales: [],
           orden: 999,
           fecha_creacion: nowIso,
           fecha_ultima_actualizacion: nowIso
         }
       ])
-      .select()
+      .select('id, titulo, estado')
       .single();
 
     if (error) throw error;
-    await writeAudit(user, 'Creó un proyecto nuevo', {
+    await writeAudit(user, 'Creó un proyecto nuevo (Dinamo)', {
       proyecto_id: created.id,
       titulo: created.titulo,
       estado: created.estado
     });
 
-    return { reply: `Proyecto **${created.titulo}** creado en **${created.estado}**.`, mutated: true };
+    return { reply: `Listo, creé **${created.titulo}** en **${created.estado}**.`, mutated: true };
+  }
+
+  if (name === 'editar_proyecto') {
+    const match = findProyectoInSnapshot(snapshot.proyectos, args.proyecto_id, args.titulo_actual || args.titulo);
+    if (!match) return { reply: 'No encontré ese trabajo para editarlo.', mutated: false };
+
+    const updates = { fecha_ultima_actualizacion: new Date().toISOString() };
+    if (args.titulo && String(args.titulo).trim()) updates.titulo = String(args.titulo).trim();
+    if (args.cliente_empresa !== undefined && args.cliente_empresa !== null) {
+      updates.cliente_empresa = String(args.cliente_empresa).trim();
+    }
+    if (args.cliente_nombre !== undefined && args.cliente_nombre !== null) {
+      updates.cliente_nombre = String(args.cliente_nombre).trim();
+    }
+    if (args.cliente_telefono !== undefined && args.cliente_telefono !== null) {
+      updates.cliente_telefono = String(args.cliente_telefono).trim();
+    }
+    if (args.notas !== undefined && args.notas !== null) {
+      updates.notas = String(args.notas).trim();
+    }
+    if (args.fecha_entrega !== undefined) {
+      updates.fecha_entrega = args.fecha_entrega === 'null' ? null : parseDateOnly(args.fecha_entrega);
+    }
+    if (args.fecha_instalacion !== undefined) {
+      updates.fecha_instalacion =
+        args.fecha_instalacion === 'null' ? null : parseDateOnly(args.fecha_instalacion);
+    }
+
+    if (Object.keys(updates).length <= 1) {
+      return { reply: 'No indicaste qué campo actualizar en el trabajo.', mutated: false };
+    }
+
+    const { data: updated, error } = await supabase
+      .from('proyectos')
+      .update(updates)
+      .eq('id', match.id)
+      .select('id, titulo')
+      .single();
+
+    if (error || !updated) throw error || new Error('No se pudo actualizar el trabajo.');
+    await writeAudit(user, 'Editó proyecto (Dinamo)', { proyecto_id: updated.id, ...updates });
+
+    return { reply: `Listo, actualicé **${updated.titulo}**.`, mutated: true };
   }
 
   if (name === 'agregar_comentario') {
-    if (!args.proyecto_id || !args.texto) {
-      return { reply: 'Falta indicar el proyecto o el texto del comentario.', mutated: false };
+    const match = findProyectoInSnapshot(snapshot.proyectos, args.proyecto_id, args.titulo);
+    const texto = String(args.texto || '').trim();
+    if (!match || !texto) {
+      return { reply: 'Indícame el trabajo y el texto del comentario.', mutated: false };
     }
-    const { error } = await supabase.from('comentarios').insert([
-      {
-        proyecto_id: args.proyecto_id,
-        autor_id: user.id,
-        autor_nombre: user.nombre || user.email,
-        autor_email: user.email,
-        texto: String(args.texto).trim()
+
+    const payload = {
+      proyecto_id: match.id,
+      texto,
+      autor_email: user.email || '',
+      autor_nombre: user.nombre || user.email || 'Usuario',
+      autor_rol: user.cargo || user.rol || ''
+    };
+
+    let { error } = await supabase.from('comentarios').insert([payload]);
+    if (error && (error.code === 'PGRST204' || /autor_/i.test(error.message || ''))) {
+      delete payload.autor_rol;
+      let retry = await supabase.from('comentarios').insert([payload]);
+      if (retry.error && (retry.error.code === 'PGRST204' || /autor_/i.test(retry.error.message || ''))) {
+        delete payload.autor_nombre;
+        retry = await supabase.from('comentarios').insert([payload]);
       }
-    ]);
+      error = retry.error;
+    }
+
     if (error) throw error;
-    return { reply: 'Comentario guardado en el proyecto.', mutated: true };
+    await writeAudit(user, 'Añadió comentario a trabajo (Dinamo)', {
+      proyecto_id: match.id,
+      titulo: match.titulo
+    });
+    return { reply: `Comentario guardado en **${match.titulo}**.`, mutated: true };
   }
 
   if (name === 'agregar_material') {
+    const match = findProyectoInSnapshot(snapshot.proyectos, args.proyecto_id, args.titulo);
+    const matNombre = String(args.nombre || '').trim();
+    if (!match || !matNombre) {
+      return { reply: 'Indícame el trabajo y el material a agregar.', mutated: false };
+    }
+
     const { data: pry } = await supabase
       .from('proyectos')
       .select('id, titulo, materiales')
-      .eq('id', args.proyecto_id)
+      .eq('id', match.id)
       .single();
-    if (!pry) return { reply: 'No encontré ese proyecto.', mutated: false };
+    if (!pry) return { reply: 'No encontré ese trabajo.', mutated: false };
 
     const mats = Array.isArray(pry.materiales) ? [...pry.materiales] : [];
     mats.push({
       id: Date.now(),
-      nombre: String(args.nombre || '').trim(),
-      cantidad: args.cantidad ? String(args.cantidad) : '1',
+      nombre: matNombre,
+      cantidad: args.cantidad ? String(args.cantidad).trim() : '',
       comprado: false
     });
 
@@ -705,36 +974,122 @@ async function executeTool(tool, user, snapshot) {
       .eq('id', pry.id);
 
     if (error) throw error;
-    return { reply: `Agregué **${args.nombre}** a **${pry.titulo}**.`, mutated: true };
+    await writeAudit(user, 'Agregó material (Dinamo)', { proyecto_id: pry.id, material: matNombre });
+    return { reply: `Agregué **${matNombre}** a **${pry.titulo}**.`, mutated: true };
+  }
+
+  if (name === 'marcar_material_comprado') {
+    const match = findProyectoInSnapshot(snapshot.proyectos, args.proyecto_id, args.titulo);
+    const needle = normalizeMatch(args.material);
+    if (!match || !needle) {
+      return { reply: 'Indícame el trabajo y el material que se compró.', mutated: false };
+    }
+
+    const { data: pry } = await supabase
+      .from('proyectos')
+      .select('id, titulo, materiales')
+      .eq('id', match.id)
+      .single();
+    if (!pry) return { reply: 'No encontré ese trabajo.', mutated: false };
+
+    const mats = Array.isArray(pry.materiales) ? [...pry.materiales] : [];
+    const idx = mats.findIndex((m) => normalizeMatch(m?.nombre).includes(needle));
+    if (idx === -1) {
+      return { reply: `No encontré "${args.material}" en los materiales de **${pry.titulo}**.`, mutated: false };
+    }
+
+    const comprado = args.comprado !== false;
+    mats[idx] = { ...mats[idx], comprado };
+    const allBought = mats.length > 0 && mats.every((m) => m.comprado);
+
+    const { error } = await supabase
+      .from('proyectos')
+      .update({
+        materiales: mats,
+        materiales_comprados: allBought,
+        fecha_ultima_actualizacion: new Date().toISOString()
+      })
+      .eq('id', pry.id);
+
+    if (error) throw error;
+    return {
+      reply: `Marqué **${mats[idx].nombre}** como ${comprado ? 'comprado' : 'pendiente'} en **${pry.titulo}**.`,
+      mutated: true
+    };
+  }
+
+  if (name === 'agregar_compra_general') {
+    const nombre = String(args.nombre || '').trim();
+    if (!nombre) return { reply: 'Indícame qué compra quieres agregar para Global\'s.', mutated: false };
+
+    const { error } = await supabase
+      .from('compras_generales')
+      .insert([{ nombre, comprado: false, creado_por: user.id }]);
+    if (error) throw error;
+
+    await writeAudit(user, 'Agregó compra general de Global\'s (Dinamo)', { item: nombre });
+    return { reply: `Agregué **${nombre}** a la lista de compras de Global's.`, mutated: true };
+  }
+
+  if (name === 'marcar_compra_general_comprada') {
+    const target = findCompraGeneralInSnapshot(snapshot.compras_generales, args.compra_id, args.nombre);
+    if (!target) return { reply: 'No encontré esa compra pendiente en la lista general.', mutated: false };
+
+    const { error } = await supabase
+      .from('compras_generales')
+      .update({ comprado: true, updated_at: new Date().toISOString() })
+      .eq('id', target.id);
+    if (error) throw error;
+
+    await writeAudit(user, 'Marcó compra general como comprada (Dinamo)', { item: target.nombre });
+    return { reply: `Listo, marqué **${target.nombre}** como comprado.`, mutated: true };
   }
 
   if (name === 'actualizar_hito') {
-    const allowed = [
+    const boolFields = new Set([
       'presupuesto_aprobado',
+      'diseno_aprobado_cliente',
       'diseno_terminado',
       'materiales_comprados',
       'fabricado_listo',
-      'instalado'
-    ];
-    if (!allowed.includes(args.campo)) return { reply: 'Hito no reconocido.', mutated: false };
+      'instalado',
+      'pagado_completo'
+    ]);
+    const dateFields = new Set(['fecha_instalacion', 'fecha_entrega']);
+
+    const campo = String(args.campo || '').trim();
+    if (!boolFields.has(campo) && !dateFields.has(campo)) {
+      return { reply: 'Hito no reconocido.', mutated: false };
+    }
+
+    const match = findProyectoInSnapshot(snapshot.proyectos, args.proyecto_id, args.titulo);
+    if (!match) return { reply: 'No encontré ese trabajo para actualizar el hito.', mutated: false };
+
+    const valorFinal = dateFields.has(campo)
+      ? parseDateOnly(args.valor)
+      : args.valor === 'false'
+        ? false
+        : Boolean(args.valor);
+
     const { data: pry, error } = await supabase
       .from('proyectos')
       .update({
-        [args.campo]: Boolean(args.valor),
+        [campo]: valorFinal,
         fecha_ultima_actualizacion: new Date().toISOString()
       })
-      .eq('id', args.proyecto_id)
+      .eq('id', match.id)
       .select('id, titulo')
       .single();
 
-    if (error || !pry) return { reply: 'No se pudo actualizar el hito.', mutated: false };
+    if (error || !pry) throw error || new Error('No se pudo actualizar el hito.');
+
     await writeAudit(user, 'Actualizó hito de proyecto (Dinamo)', {
       proyecto_id: pry.id,
       titulo: pry.titulo,
-      campo: args.campo,
-      valor: Boolean(args.valor)
+      campo,
+      valor: valorFinal
     });
-    return { reply: `Actualicé ese hito en **${pry.titulo}**.`, mutated: true };
+    return { reply: `Actualicé **${campo.replace(/_/g, ' ')}** en **${pry.titulo}**.`, mutated: true };
   }
 
   if (name === 'crear_propuesta') {
@@ -742,10 +1097,19 @@ async function executeTool(tool, user, snapshot) {
       return { reply: 'Indícame el cliente y qué se va a diseñar.', mutated: false };
     }
 
-    const deadlineIso = parseCaracasDeadline(args.fecha_limite, args.dias_limite ?? 2);
-    const disenador = args.disenador_id
-      ? snapshot.disenadores.find((d) => d.id === args.disenador_id)
-      : null;
+    const prioridad = ['baja', 'normal', 'alta', 'urgente'].includes(args.prioridad)
+      ? args.prioridad
+      : 'normal';
+
+    const deadlineIso =
+      prioridad === 'urgente' && !args.fecha_limite
+        ? null
+        : parseCaracasDeadline(args.fecha_limite, args.dias_limite ?? 2);
+
+    const disenador =
+      args.disenador_id || args.disenador_nombre
+        ? findProfileInSnapshot(snapshot.disenadores, args.disenador_id, args.disenador_nombre)
+        : null;
 
     const { data: created, error } = await supabase
       .from('propuestas_diseno')
@@ -754,9 +1118,7 @@ async function executeTool(tool, user, snapshot) {
           titulo: String(args.titulo).trim(),
           cliente_empresa: String(args.cliente_empresa).trim(),
           descripcion: String(args.descripcion || '').trim(),
-          prioridad: ['baja', 'normal', 'alta', 'urgente'].includes(args.prioridad)
-            ? args.prioridad
-            : 'normal',
+          prioridad,
           disenador_id: disenador?.id || null,
           creado_por: user.id,
           estado: disenador ? 'en_diseno' : 'por_asignar',
@@ -765,7 +1127,7 @@ async function executeTool(tool, user, snapshot) {
           ...(args.medidas ? { hoja_levantamiento: { medidas: String(args.medidas).trim() } } : {})
         }
       ])
-      .select()
+      .select('id, titulo, cliente_empresa')
       .single();
 
     if (error) throw error;
@@ -776,14 +1138,15 @@ async function executeTool(tool, user, snapshot) {
     });
 
     return {
-      reply: `**${created.titulo}** (${created.cliente_empresa})${disenador ? ` asignado a ${disenador.nombre}` : ''}`,
+      reply: `**${created.titulo}** (${created.cliente_empresa})${disenador ? ` asignado a ${disenador.nombre}` : ''}${prioridad === 'urgente' ? ' con carácter urgente' : ''}`,
       mutated: true,
       createdPropuesta: true
     };
   }
 
   if (name === 'editar_propuesta') {
-    if (!args.propuesta_id) return { reply: 'No identifiqué cuál propuesta editar.', mutated: false };
+    const match = findPropuestaInSnapshot(snapshot.propuestas, args.propuesta_id, args.titulo_actual || args.titulo);
+    if (!match) return { reply: 'No identifiqué cuál propuesta editar.', mutated: false };
 
     const updates = {};
     if (args.titulo) updates.titulo = String(args.titulo).trim();
@@ -793,10 +1156,14 @@ async function executeTool(tool, user, snapshot) {
     }
     if (['baja', 'normal', 'alta', 'urgente'].includes(args.prioridad)) {
       updates.prioridad = args.prioridad;
+      if (args.prioridad === 'urgente' && args.fecha_limite === undefined) {
+        updates.fecha_limite = null;
+      }
     }
-    if (args.disenador_id !== undefined) {
-      updates.disenador_id = args.disenador_id || null;
-      if (args.disenador_id) updates.estado = 'en_diseno';
+    if (args.disenador_id !== undefined || args.disenador_nombre) {
+      const dis = findProfileInSnapshot(snapshot.disenadores, args.disenador_id, args.disenador_nombre);
+      updates.disenador_id = dis ? dis.id : null;
+      if (dis) updates.estado = 'en_diseno';
     }
     if (args.fecha_limite !== undefined) {
       updates.fecha_limite = parseCaracasDeadline(args.fecha_limite, null);
@@ -809,11 +1176,11 @@ async function executeTool(tool, user, snapshot) {
     const { data: updated, error } = await supabase
       .from('propuestas_diseno')
       .update(updates)
-      .eq('id', args.propuesta_id)
+      .eq('id', match.id)
       .select('id, titulo, cliente_empresa')
       .single();
 
-    if (error || !updated) return { reply: 'No se pudo actualizar esa propuesta.', mutated: false };
+    if (error || !updated) throw error || new Error('No se pudo actualizar esa propuesta.');
     await writeAudit(user, 'Editó propuesta de diseño (Dinamo)', {
       propuesta_id: updated.id,
       ...updates
@@ -827,11 +1194,14 @@ async function executeTool(tool, user, snapshot) {
 
   if (name === 'crear_levantamiento') {
     const empresa = String(args.cliente_empresa || '').trim();
-    if (!empresa) return { reply: 'Necesito al menos el nombre del cliente o empresa para crear el levantamiento.', mutated: false };
+    if (!empresa) {
+      return { reply: 'Necesito al menos el nombre del cliente o empresa para crear el levantamiento.', mutated: false };
+    }
 
-    const respProfile = args.responsable_id
-      ? snapshot.profiles.find((p) => p.id === args.responsable_id)
-      : null;
+    const respProfile =
+      args.responsable_id || args.responsable_nombre
+        ? findProfileInSnapshot(snapshot.profiles, args.responsable_id, args.responsable_nombre)
+        : null;
 
     const { data: created, error } = await supabase
       .from('levantamientos')
@@ -868,15 +1238,23 @@ async function executeTool(tool, user, snapshot) {
   }
 
   if (name === 'levantamiento_a_propuesta') {
-    if (!args.levantamiento_id) return { reply: 'Indícame qué levantamiento quieres enviar a propuestas.', mutated: false };
+    const match = findLevantamientoInSnapshot(snapshot.levantamientos, args.levantamiento_id, args.cliente_empresa);
+    if (!match) return { reply: 'No encontré esa hoja de levantamiento.', mutated: false };
+
     const { data: lev, error: levErr } = await supabase
       .from('levantamientos')
       .select('*')
-      .eq('id', args.levantamiento_id)
+      .eq('id', match.id)
       .single();
     if (levErr || !lev) return { reply: 'No encontré esa hoja de levantamiento.', mutated: false };
+    if (lev.propuesta_id) {
+      return { reply: `El levantamiento de **${lev.cliente_empresa}** ya tiene una propuesta de diseño creada.`, mutated: false };
+    }
 
-    const dis = args.disenador_id ? snapshot.disenadores.find((d) => d.id === args.disenador_id) : null;
+    const dis =
+      args.disenador_id || args.disenador_nombre
+        ? findProfileInSnapshot(snapshot.disenadores, args.disenador_id, args.disenador_nombre)
+        : null;
     const titulo = (lev.tipo_trabajo || '').trim() || `Diseño - ${lev.cliente_empresa}`;
 
     const { data: created, error } = await supabase
@@ -917,33 +1295,60 @@ async function executeTool(tool, user, snapshot) {
     });
 
     return {
-      reply: `Listo, envié el levantamiento de **${created.cliente_empresa}** a Propuestas${dis ? ` asignado a ${dis.nombre}` : ''}.`,
+      reply: `Listo, envié el levantamiento de **${created.cliente_empresa}** a Diseños${dis ? ` asignado a ${dis.nombre}` : ''}.`,
       mutated: true,
       createdPropuesta: true
     };
   }
 
   if (name === 'levantamiento_a_proyecto') {
-    if (!args.levantamiento_id) return { reply: 'Indícame qué levantamiento quieres convertir en proyecto.', mutated: false };
+    const match = findLevantamientoInSnapshot(snapshot.levantamientos, args.levantamiento_id, args.cliente_empresa);
+    if (!match) return { reply: 'No encontré esa hoja de levantamiento.', mutated: false };
+
     const { data: lev, error: levErr } = await supabase
       .from('levantamientos')
       .select('*')
-      .eq('id', args.levantamiento_id)
+      .eq('id', match.id)
       .single();
     if (levErr || !lev) return { reply: 'No encontré esa hoja de levantamiento.', mutated: false };
+    if (lev.proyecto_id) {
+      return { reply: `El levantamiento de **${lev.cliente_empresa}** ya está vinculado a un trabajo.`, mutated: false };
+    }
 
     const columna = args.columna_destino || snapshot.columnas[0] || 'Levantamiento Técnico';
     const nowIso = new Date().toISOString();
     const titulo = lev.tipo_trabajo
       ? `${lev.tipo_trabajo} - ${lev.cliente_empresa}`
-      : `Proyecto - ${lev.cliente_empresa}`;
+      : `Trabajo - ${lev.cliente_empresa}`;
 
     const notas = [
       lev.ubicacion ? `Ubicación: ${lev.ubicacion}` : '',
       lev.medidas ? `Medidas: ${lev.medidas}` : '',
       lev.materiales_sugeridos ? `Materiales sugeridos: ${lev.materiales_sugeridos}` : '',
       lev.notas || ''
-    ].filter(Boolean).join('\n');
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const encargados = buildDefaultLeaders(snapshot.profiles);
+    if (lev.responsable_id && !encargados.some((e) => (e.user_id || e.id) === lev.responsable_id)) {
+      encargados.push({
+        user_id: lev.responsable_id,
+        id: lev.responsable_id,
+        nombre: lev.responsable_nombre || 'Responsable',
+        rol: 'Levantamiento'
+      });
+    }
+
+    const parsedMats = (lev.materiales_sugeridos || '')
+      .split(/[,;\n]+/)
+      .map((m) => m.trim())
+      .filter(Boolean)
+      .map((nombre, idx) => ({
+        id: `lev-${Date.now()}-${idx}`,
+        nombre,
+        comprado: false
+      }));
 
     const { data: created, error } = await supabase
       .from('proyectos')
@@ -958,11 +1363,9 @@ async function executeTool(tool, user, snapshot) {
           orden: 0,
           levantamiento_fecha: lev.created_at || nowIso,
           fecha_creacion: nowIso,
-          fecha_ultimo_movimiento: nowIso,
-          materiales: [],
-          encargados: lev.responsable_id
-            ? [{ user_id: lev.responsable_id, id: lev.responsable_id, nombre: lev.responsable_nombre || 'Responsable', rol: 'Levantamiento', es_levantamiento: true }]
-            : []
+          fecha_ultima_actualizacion: nowIso,
+          materiales: parsedMats,
+          encargados
         }
       ])
       .select('id, titulo, estado')
@@ -980,9 +1383,143 @@ async function executeTool(tool, user, snapshot) {
     });
 
     return {
-      reply: `Listo, creé el proyecto **${created.titulo}** en **${created.estado}** desde el levantamiento.`,
+      reply: `Listo, creé el trabajo **${created.titulo}** en **${created.estado}** desde el levantamiento.`,
       mutated: true
     };
+  }
+
+  if (name === 'crear_lead') {
+    const titulo = String(args.titulo || '').trim();
+    if (!titulo) return { reply: 'Necesito saber qué solicita el cliente para registrar el lead.', mutated: false };
+    const nowIso = new Date().toISOString();
+
+    const { data: created, error } = await supabase
+      .from('leads')
+      .insert([
+        {
+          titulo,
+          cliente_empresa: String(args.cliente_empresa || 'Particular').trim(),
+          cliente_nombre: String(args.cliente_nombre || '').trim(),
+          cliente_telefono: String(args.cliente_telefono || '').trim(),
+          notas: String(args.notas || '').trim(),
+          fuente: 'manual',
+          estado: 'nuevo',
+          created_at: nowIso,
+          updated_at: nowIso
+        }
+      ])
+      .select('id, titulo, cliente_empresa')
+      .single();
+
+    if (error) throw error;
+    await writeAudit(user, 'Registró Lead (Dinamo)', { lead_id: created.id, empresa: created.cliente_empresa });
+    return { reply: `Listo, registré el lead **${created.titulo}** (${created.cliente_empresa}).`, mutated: true };
+  }
+
+  if (name === 'actualizar_lead') {
+    const target = findLeadInSnapshot(snapshot.leads, args.lead_id, args.query);
+    if (!target) return { reply: 'No encontré ese lead.', mutated: false };
+
+    const updates = { updated_at: new Date().toISOString() };
+    if (args.estado === 'contactado' || args.estado === 'nuevo') updates.estado = args.estado;
+    if (args.notas !== undefined && args.notas !== null) updates.notas = String(args.notas).trim();
+
+    const { error } = await supabase.from('leads').update(updates).eq('id', target.id);
+    if (error) throw error;
+    return {
+      reply: `Actualicé el lead **${target.titulo}**${updates.estado ? ` (${updates.estado})` : ''}.`,
+      mutated: true
+    };
+  }
+
+  if (name === 'lead_a_levantamiento') {
+    const target = findLeadInSnapshot(snapshot.leads, args.lead_id, args.query);
+    if (!target) return { reply: 'No encontré ese lead.', mutated: false };
+
+    const { data: lead } = await supabase.from('leads').select('*').eq('id', target.id).single();
+    if (!lead) return { reply: 'No encontré ese lead.', mutated: false };
+    if (lead.levantamiento_id) {
+      return { reply: `El lead **${lead.titulo}** ya tiene un levantamiento creado.`, mutated: false };
+    }
+
+    const { data: created, error } = await supabase
+      .from('levantamientos')
+      .insert([
+        {
+          cliente_empresa: lead.cliente_empresa || 'Particular',
+          cliente_nombre: lead.cliente_nombre || '',
+          cliente_telefono: lead.cliente_telefono || '',
+          tipo_trabajo: lead.titulo || '',
+          notas: lead.notas || '',
+          estado: 'pendiente',
+          creado_por: user.id,
+          responsable_id: user.id,
+          responsable_nombre: user.nombre || '',
+          fotos: []
+        }
+      ])
+      .select('id, cliente_empresa')
+      .single();
+
+    if (error) throw error;
+    await supabase
+      .from('leads')
+      .update({ levantamiento_id: String(created.id), updated_at: new Date().toISOString() })
+      .eq('id', lead.id);
+
+    return { reply: `Listo, creé el levantamiento para **${created.cliente_empresa}** desde el lead.`, mutated: true };
+  }
+
+  if (name === 'lead_a_proyecto') {
+    const target = findLeadInSnapshot(snapshot.leads, args.lead_id, args.query);
+    if (!target) return { reply: 'No encontré ese lead.', mutated: false };
+
+    const { data: lead } = await supabase.from('leads').select('*').eq('id', target.id).single();
+    if (!lead) return { reply: 'No encontré ese lead.', mutated: false };
+    if (lead.proyecto_id) {
+      return { reply: `El lead **${lead.titulo}** ya fue convertido en trabajo.`, mutated: false };
+    }
+
+    const nowIso = new Date().toISOString();
+    const columna = args.columna_destino || snapshot.columnas[0] || 'Levantamiento Técnico';
+    const titulo = lead.cliente_empresa && !normalizeMatch(lead.titulo).includes(normalizeMatch(lead.cliente_empresa))
+      ? `${lead.titulo} - ${lead.cliente_empresa}`
+      : lead.titulo;
+
+    const { data: created, error } = await supabase
+      .from('proyectos')
+      .insert([
+        {
+          titulo,
+          cliente_empresa: lead.cliente_empresa || 'Particular',
+          cliente_nombre: lead.cliente_nombre || '',
+          cliente_telefono: lead.cliente_telefono || '',
+          notas: lead.notas || '',
+          estado: columna,
+          orden: 0,
+          fecha_creacion: nowIso,
+          fecha_ultima_actualizacion: nowIso,
+          materiales: [],
+          encargados: buildDefaultLeaders(snapshot.profiles)
+        }
+      ])
+      .select('id, titulo, estado')
+      .single();
+
+    if (error) throw error;
+    await supabase
+      .from('leads')
+      .update({ proyecto_id: String(created.id), updated_at: nowIso })
+      .eq('id', lead.id);
+
+    if (lead.levantamiento_id) {
+      await supabase
+        .from('levantamientos')
+        .update({ proyecto_id: String(created.id), estado: 'en_proyecto', updated_at: nowIso })
+        .eq('id', lead.levantamiento_id);
+    }
+
+    return { reply: `Listo, convertí el lead en el trabajo **${created.titulo}** en **${created.estado}**.`, mutated: true };
   }
 
   if (name === 'configurar_meta_diseno') {
@@ -1037,12 +1574,15 @@ async function executeTool(tool, user, snapshot) {
       }
     }
 
-    const levTarget = (args.levantamiento_id || args.levantamiento_cliente)
-      ? findLevantamientoInSnapshot(snapshot.levantamientos, args.levantamiento_id, args.levantamiento_cliente)
-      : null;
+    const levTarget =
+      args.levantamiento_id || args.levantamiento_cliente
+        ? findLevantamientoInSnapshot(snapshot.levantamientos, args.levantamiento_id, args.levantamiento_cliente)
+        : null;
 
     const levLabel = levTarget
-      ? [levTarget.cliente_empresa, levTarget.tipo_trabajo].filter(Boolean).join(' · ')
+      ? [levTarget.empresa || levTarget.cliente_empresa, levTarget.trabajo || levTarget.tipo_trabajo]
+          .filter(Boolean)
+          .join(' · ')
       : '';
 
     const { data: created, error } = await supabase
@@ -1051,7 +1591,7 @@ async function executeTool(tool, user, snapshot) {
         {
           user_id: user.id,
           responsable_id: respProfile ? respProfile.id : user.id,
-          responsable_nombre: respProfile ? (respProfile.nombre || respProfile.email || '') : (user.nombre || ''),
+          responsable_nombre: respProfile ? respProfile.nombre || respProfile.email || '' : user.nombre || '',
           creado_por_nombre: user.nombre || '',
           titulo,
           descripcion: String(args.descripcion || '').trim(),
@@ -1076,9 +1616,7 @@ async function executeTool(tool, user, snapshot) {
     const limiteTxt = created.fecha_limite
       ? ` con límite ${new Date(created.fecha_limite).toLocaleDateString('es-VE', { day: '2-digit', month: 'short', timeZone: 'America/Caracas' })}`
       : '';
-    const respTxt = respProfile && respProfile.id !== user.id
-      ? ` asignado a **${respProfile.nombre}**`
-      : '';
+    const respTxt = respProfile && respProfile.id !== user.id ? ` asignado a **${respProfile.nombre}**` : '';
     const levTxt = created.levantamiento_label ? ` vinculado a **${created.levantamiento_label}**` : '';
     return {
       reply: `Listo, anoté el pendiente: **${created.titulo}**${respTxt}${levTxt}${limiteTxt}.`,
@@ -1160,10 +1698,19 @@ async function executeTool(tool, user, snapshot) {
       updates.levantamiento_id = null;
       updates.levantamiento_label = '';
     } else if (args.levantamiento_id || args.levantamiento_cliente) {
-      const levTarget = findLevantamientoInSnapshot(snapshot.levantamientos, args.levantamiento_id, args.levantamiento_cliente);
+      const levTarget = findLevantamientoInSnapshot(
+        snapshot.levantamientos,
+        args.levantamiento_id,
+        args.levantamiento_cliente
+      );
       if (levTarget) {
         updates.levantamiento_id = String(levTarget.id);
-        updates.levantamiento_label = [levTarget.cliente_empresa, levTarget.tipo_trabajo].filter(Boolean).join(' · ');
+        updates.levantamiento_label = [
+          levTarget.empresa || levTarget.cliente_empresa,
+          levTarget.trabajo || levTarget.tipo_trabajo
+        ]
+          .filter(Boolean)
+          .join(' · ');
       }
     }
 
@@ -1271,12 +1818,20 @@ export async function processDinamoMessage({ user, message, reset = false }) {
   if (toolList.length > 0) {
     const results = [];
     for (const t of toolList) {
-      const res = await executeTool(t, user, snapshot);
-      results.push(res);
-      if (res.mutated) mutated = true;
+      try {
+        const res = await executeTool(t, user, snapshot);
+        results.push(res);
+        if (res.mutated) mutated = true;
+      } catch (err) {
+        console.error(`[DINAMO] Error en tool "${t.name}":`, err.message);
+        results.push({
+          reply: `No pude completar "${t.name}": ${err.message}`,
+          mutated: false
+        });
+      }
     }
 
-    const allCreatedPropuestas = results.every((r) => r.createdPropuesta);
+    const allCreatedPropuestas = results.length > 0 && results.every((r) => r.createdPropuesta);
     if (allCreatedPropuestas && results.length > 1) {
       finalReply = `Listo, creé ${results.length} propuestas separadas: ${results.map((r) => r.reply).join(' · ')}.`;
     } else if (allCreatedPropuestas && results.length === 1) {
