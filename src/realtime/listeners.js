@@ -8,6 +8,7 @@ import {
 import { startDesignerGoalsScheduler } from '../services/designerGoals.js';
 
 const recentUpdates = new Set();
+const recentActors = new Map();
 const retryTimers = new Map();
 const activeChannels = new Map();
 const projectCache = new Map();
@@ -17,7 +18,83 @@ const pendienteCache = new Map();
 
 const LEADERSHIP_ROLES = ['direccion_general', 'director_comercial'];
 const OPS_ROLES = ['direccion_general', 'director_comercial', 'gerente_operaciones', 'asistente_operaciones'];
-const ADMIN_BUYER_ROLES = ['admin_rrhh', 'direccion_general'];
+const ADMIN_BUYER_ROLES = ['admin_rrhh', 'direccion_general', 'master'];
+
+const ACTOR_TTL_MS = 20_000;
+
+function recordActor(entityType, entityId, userId) {
+  if (!entityType || !entityId || !userId) return;
+  const key = `${entityType}:${String(entityId)}`;
+  recentActors.set(key, { userId: String(userId), ts: Date.now() });
+}
+
+function getCachedActor(entityType, entityId) {
+  if (!entityType || !entityId) return null;
+  const key = `${entityType}:${String(entityId)}`;
+  const entry = recentActors.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.ts > ACTOR_TTL_MS) {
+    recentActors.delete(key);
+    return null;
+  }
+  return entry.userId;
+}
+
+function handleAuditLogInsert(payload) {
+  const row = payload?.new;
+  if (!row?.usuario_id || !row?.detalles || typeof row.detalles !== 'object') return;
+  const d = row.detalles;
+  if (d.proyecto_id) recordActor('proyecto', d.proyecto_id, row.usuario_id);
+  if (d.propuesta_id) recordActor('propuesta', d.propuesta_id, row.usuario_id);
+  if (d.levantamiento_id) recordActor('levantamiento', d.levantamiento_id, row.usuario_id);
+}
+
+async function resolveActorId({ explicitActorId = null, entityType = null, entityId = null } = {}) {
+  if (explicitActorId) return String(explicitActorId);
+  if (!entityType || !entityId) return null;
+
+  const immediate = getCachedActor(entityType, entityId);
+  if (immediate) return immediate;
+
+  // Esperar brevemente a que llegue el logAudit que el frontend/Dinamo inserta justo tras el update
+  await new Promise((r) => setTimeout(r, 550));
+
+  const afterWait = getCachedActor(entityType, entityId);
+  if (afterWait) return afterWait;
+
+  try {
+    const fieldName =
+      entityType === 'proyecto'
+        ? 'proyecto_id'
+        : entityType === 'propuesta'
+          ? 'propuesta_id'
+          : entityType === 'levantamiento'
+            ? 'levantamiento_id'
+            : null;
+    if (!fieldName) return null;
+
+    const sinceIso = new Date(Date.now() - 12_000).toISOString();
+    const { data } = await supabase
+      .from('audit_logs')
+      .select('usuario_id, detalles, created_at')
+      .gte('created_at', sinceIso)
+      .order('created_at', { ascending: false })
+      .limit(12);
+
+    const targetStr = String(entityId);
+    const match = (data || []).find(
+      (r) => r?.usuario_id && r?.detalles && String(r.detalles[fieldName] || '') === targetStr
+    );
+    if (match?.usuario_id) {
+      recordActor(entityType, entityId, match.usuario_id);
+      return String(match.usuario_id);
+    }
+  } catch {
+    // Silencioso si audit_logs no responde
+  }
+
+  return null;
+}
 
 function shouldProcess(key, ttlMs = 6000) {
   if (recentUpdates.has(key)) return false;
@@ -279,12 +356,22 @@ async function handleProjectInsert(payload) {
 
   if (!shouldProcess(`proy-ins-${newRecord.id}`, 8000)) return;
 
+  const actorId = await resolveActorId({
+    explicitActorId: newRecord.creado_por || null,
+    entityType: 'proyecto',
+    entityId: newRecord.id
+  });
+
   const cliente = newRecord.cliente_empresa || newRecord.cliente_nombre || '';
   const groups = getProjectGroups(newRecord);
   const alreadyNotified = new Set();
+  if (actorId) alreadyNotified.add(actorId);
 
   // A) Encargados asignados desde la creación (WhatsApp solo a ejecutores directos; líderes/ops solo Push)
-  const assignedProfiles = await resolveTargetProfiles(groups.all);
+  const assignedProfiles = await resolveTargetProfiles({
+    ...groups.all,
+    excludeUserIds: actorId ? [actorId] : []
+  });
   if (assignedProfiles.length > 0) {
     assignedProfiles.forEach((p) => alreadyNotified.add(p.id));
     const opsSet = new Set([...OPS_ROLES, 'master']);
@@ -294,6 +381,7 @@ async function handleProjectInsert(payload) {
     if (directExecutors.length > 0) {
       await notifyProfiles({
         profiles: directExecutors,
+        excludeUserId: actorId,
         pushTitle: '📌 Nuevo Trabajo Asignado',
         pushBody: `Te asignaron "${newRecord.titulo}"${cliente ? ` (${cliente})` : ''} en ${newRecord.estado || 'Trabajos'}.`,
         waText: `📌 *Nuevo Trabajo Asignado*\n*Trabajo:* ${newRecord.titulo}${cliente ? `\n*Cliente:* ${cliente}` : ''}\n*Fase:* ${newRecord.estado || 'Inicial'}\n\n_Revisa los detalles en la app._`,
@@ -303,6 +391,7 @@ async function handleProjectInsert(payload) {
     if (opsAssigned.length > 0) {
       await notifyProfiles({
         profiles: opsAssigned,
+        excludeUserId: actorId,
         pushTitle: '🆕 Nuevo Trabajo Creado',
         pushBody: `"${newRecord.titulo}"${cliente ? ` (${cliente})` : ''} · Fase: ${newRecord.estado || 'Inicial'}.`,
         waText: null,
@@ -319,6 +408,7 @@ async function handleProjectInsert(payload) {
   if (opsProfiles.length > 0) {
     await notifyProfiles({
       profiles: opsProfiles,
+      excludeUserId: actorId,
       pushTitle: '🆕 Nuevo Trabajo Creado',
       pushBody: `"${newRecord.titulo}"${cliente ? ` (${cliente})` : ''} · Fase: ${newRecord.estado || 'Inicial'}.`,
       waText: null,
@@ -326,16 +416,18 @@ async function handleProjectInsert(payload) {
     });
   }
 
-  // C) Si se creó con materiales, avisar a compras/administración
+  // C) Si se creó con materiales, avisar a compras/administración (nunca al mismo que los creó)
   const mats = Array.isArray(newRecord.materiales) ? newRecord.materiales : [];
   if (mats.length > 0) {
     const matRefs = extractUserRefs(groups.materiales);
     const buyerProfiles = await resolveTargetProfiles({
       ...matRefs,
-      roles: ADMIN_BUYER_ROLES
+      roles: ADMIN_BUYER_ROLES,
+      excludeUserIds: actorId ? [actorId] : []
     });
     await notifyProfiles({
       profiles: buyerProfiles,
+      excludeUserId: actorId,
       pushTitle: '🛒 Materiales para Compra',
       pushBody: `Nuevo proyecto "${newRecord.titulo}" requiere ${mats.length} material(es).`,
       waText: `🛒 *Materiales para Compra*\nNuevo proyecto *"${newRecord.titulo}"*:\n${mats.map((m) => `• ${m.nombre}`).join('\n')}`,
@@ -352,6 +444,11 @@ async function handleProjectUpdate(payload) {
   const oldRecord = Object.keys(payload.old || {}).length > 1 ? payload.old : cached;
   cacheProject(newRecord);
 
+  const actorId = await resolveActorId({
+    entityType: 'proyecto',
+    entityId: newRecord.id
+  });
+
   const oldGroups = getProjectGroups(oldRecord);
   const newGroups = getProjectGroups(newRecord);
   const cliente = newRecord.cliente_empresa || newRecord.cliente_nombre || '';
@@ -359,7 +456,10 @@ async function handleProjectUpdate(payload) {
   // 1) Asignación / remoción de Encargados de Proyecto (y Levantamiento)
   const projDiff = diffAssignments(oldGroups.proyecto, newGroups.proyecto);
   if (projDiff.added.userIds.length > 0 || projDiff.added.emails.length > 0) {
-    const addedProfiles = await resolveTargetProfiles(projDiff.added);
+    const addedProfiles = await resolveTargetProfiles({
+      ...projDiff.added,
+      excludeUserIds: actorId ? [actorId] : []
+    });
     const levDiff = diffAssignments(oldGroups.levantamiento, newGroups.levantamiento);
     const levIds = new Set(levDiff.added.userIds);
 
@@ -367,6 +467,7 @@ async function handleProjectUpdate(payload) {
       const isLev = levIds.has(prof.id);
       await notifyProfiles({
         profiles: [prof],
+        excludeUserId: actorId,
         pushTitle: isLev ? '📋 Asignado a Levantamiento' : '📌 Nuevo Proyecto Asignado',
         pushBody: isLev
           ? `Fuiste asignado al levantamiento de "${newRecord.titulo}"${cliente ? ` (${cliente})` : ''}.`
@@ -379,9 +480,13 @@ async function handleProjectUpdate(payload) {
     }
   }
   if (projDiff.removed.userIds.length > 0 || projDiff.removed.emails.length > 0) {
-    const removedProfiles = await resolveTargetProfiles(projDiff.removed);
+    const removedProfiles = await resolveTargetProfiles({
+      ...projDiff.removed,
+      excludeUserIds: actorId ? [actorId] : []
+    });
     await notifyProfiles({
       profiles: removedProfiles,
+      excludeUserId: actorId,
       pushTitle: '📌 Removido de Proyecto',
       pushBody: `Fuiste removido del proyecto "${newRecord.titulo}".`,
       waText: `📌 *Removido del Proyecto*\nHas sido removido del proyecto: *${newRecord.titulo}*.`,
@@ -392,9 +497,13 @@ async function handleProjectUpdate(payload) {
   // 2) Asignación / remoción de Encargados de Materiales / Compras
   const matDiff = diffAssignments(oldGroups.materiales, newGroups.materiales);
   if (matDiff.added.userIds.length > 0 || matDiff.added.emails.length > 0) {
-    const profiles = await resolveTargetProfiles(matDiff.added);
+    const profiles = await resolveTargetProfiles({
+      ...matDiff.added,
+      excludeUserIds: actorId ? [actorId] : []
+    });
     await notifyProfiles({
       profiles,
+      excludeUserId: actorId,
       pushTitle: '🛒 Asignado a Compras / Materiales',
       pushBody: `Te asignaron las compras de materiales de "${newRecord.titulo}".`,
       waText: `🛒 *Asignado a Compras / Materiales*\nProyecto: *${newRecord.titulo}*${cliente ? `\nCliente: ${cliente}` : ''}\n\n_Revisa la lista de materiales en la app._`,
@@ -402,9 +511,13 @@ async function handleProjectUpdate(payload) {
     });
   }
   if (matDiff.removed.userIds.length > 0 || matDiff.removed.emails.length > 0) {
-    const profiles = await resolveTargetProfiles(matDiff.removed);
+    const profiles = await resolveTargetProfiles({
+      ...matDiff.removed,
+      excludeUserIds: actorId ? [actorId] : []
+    });
     await notifyProfiles({
       profiles,
+      excludeUserId: actorId,
       pushTitle: '🛒 Removido de Compras',
       pushBody: `Ya no estás asignado a compras de materiales en "${newRecord.titulo}".`,
       waText: `🛒 *Removido de Compras*\nYa no estás asignado a los materiales de *${newRecord.titulo}*.`,
@@ -415,9 +528,13 @@ async function handleProjectUpdate(payload) {
   // 3) Asignación / remoción de Diseñadores del Proyecto
   const disDiff = diffAssignments(oldGroups.diseno, newGroups.diseno);
   if (disDiff.added.userIds.length > 0 || disDiff.added.emails.length > 0) {
-    const profiles = await resolveTargetProfiles(disDiff.added);
+    const profiles = await resolveTargetProfiles({
+      ...disDiff.added,
+      excludeUserIds: actorId ? [actorId] : []
+    });
     await notifyProfiles({
       profiles,
+      excludeUserId: actorId,
       pushTitle: '🎨 Asignado como Diseñador',
       pushBody: `Te asignaron el diseño del proyecto "${newRecord.titulo}"${cliente ? ` (${cliente})` : ''}.`,
       waText: `🎨 *Asignado a Diseño de Proyecto*\nProyecto: *${newRecord.titulo}*${cliente ? `\nCliente: ${cliente}` : ''}\nFase: ${newRecord.estado}`,
@@ -425,9 +542,13 @@ async function handleProjectUpdate(payload) {
     });
   }
   if (disDiff.removed.userIds.length > 0 || disDiff.removed.emails.length > 0) {
-    const profiles = await resolveTargetProfiles(disDiff.removed);
+    const profiles = await resolveTargetProfiles({
+      ...disDiff.removed,
+      excludeUserIds: actorId ? [actorId] : []
+    });
     await notifyProfiles({
       profiles,
+      excludeUserId: actorId,
       pushTitle: '🎨 Removido de Diseño',
       pushBody: `Fuiste removido del área de diseño en "${newRecord.titulo}".`,
       waText: `🎨 *Removido de Diseño*\nYa no estás asignado al diseño de *${newRecord.titulo}*.`,
@@ -435,7 +556,7 @@ async function handleProjectUpdate(payload) {
     });
   }
 
-  // 4) Eventos de materiales agregados
+  // 4) Eventos de materiales agregados (nunca al mismo que los agregó)
   const oldMats = Array.isArray(oldRecord.materiales) ? oldRecord.materiales : [];
   const newMats = Array.isArray(newRecord.materiales) ? newRecord.materiales : [];
   const addedMats = newMats.filter(
@@ -452,10 +573,12 @@ async function handleProjectUpdate(payload) {
     const matRefs = extractUserRefs(newGroups.materiales);
     const buyerProfiles = await resolveTargetProfiles({
       ...matRefs,
-      roles: ADMIN_BUYER_ROLES
+      roles: ADMIN_BUYER_ROLES,
+      excludeUserIds: actorId ? [actorId] : []
     });
     await notifyProfiles({
       profiles: buyerProfiles,
+      excludeUserId: actorId,
       pushTitle: '🛒 Materiales para Compra',
       pushBody: `${newRecord.titulo}: ${addedMats.length} material(es) nuevo(s) (${resumen.slice(0, 70)}).`,
       waText: `🛒 *Materiales para Compra*\nProyecto: *"${newRecord.titulo}"*\n${addedMats.map((m) => `• ${m.nombre}${m.cantidad ? ` (Cant: ${m.cantidad})` : ''}`).join('\n')}`,
@@ -467,10 +590,14 @@ async function handleProjectUpdate(payload) {
   const silenced = isSilencedState(newRecord.estado);
 
   if (!oldRecord.presupuesto_aprobado && newRecord.presupuesto_aprobado === true && shouldProcess(`pres-${newRecord.id}`, 8000)) {
-    const adminBuyers = await resolveTargetProfiles({ roles: ADMIN_BUYER_ROLES });
+    const adminBuyers = await resolveTargetProfiles({
+      roles: ADMIN_BUYER_ROLES,
+      excludeUserIds: actorId ? [actorId] : []
+    });
     const adminIds = adminBuyers.map((p) => p.id);
     await notifyProfiles({
       profiles: adminBuyers,
+      excludeUserId: actorId,
       pushTitle: '💰 Presupuesto Aprobado',
       pushBody: `"${newRecord.titulo}"${cliente ? ` (${cliente})` : ''} tiene presupuesto aprobado.`,
       waText: `💰 *Presupuesto Aprobado*\n*Trabajo:* ${newRecord.titulo}${cliente ? `\n*Cliente:* ${cliente}` : ''}\n*Fase:* ${newRecord.estado}`,
@@ -479,11 +606,12 @@ async function handleProjectUpdate(payload) {
 
     const otherAssigned = await resolveTargetProfiles({
       ...newGroups.all,
-      excludeUserIds: adminIds
+      excludeUserIds: [...adminIds, ...(actorId ? [actorId] : [])]
     });
     if (otherAssigned.length > 0) {
       await notifyProfiles({
         profiles: otherAssigned,
+        excludeUserId: actorId,
         pushTitle: '💰 Presupuesto Aprobado',
         pushBody: `"${newRecord.titulo}"${cliente ? ` (${cliente})` : ''} tiene presupuesto aprobado.`,
         waText: null,
@@ -653,6 +781,7 @@ async function handleProjectUpdate(payload) {
       const msg = alerts.join('\n\n');
       await notifyProfiles({
         profiles: targets,
+        excludeUserId: actorId,
         pushTitle: `Actualización: ${newRecord.titulo}`,
         pushBody: msg.replace(/\*/g, ''),
         waText: null,
@@ -782,10 +911,11 @@ async function handlePropuestaChange(payload) {
       ? '_Entra a la app (Diseños) para ver las fotos y detalles._'
       : '_Entra a la app (Diseños) para ver las indicaciones y detalles._';
 
-    if (newRec.disenador_id) {
+    if (newRec.disenador_id && newRec.disenador_id !== newRec.creado_por) {
       const designerProfiles = await getProfilesByIds([newRec.disenador_id]);
       await notifyProfiles({
         profiles: designerProfiles,
+        excludeUserId: newRec.creado_por || null,
         pushTitle: isUrgent ? '🚨 Diseño URGENTE Asignado' : '🎨 Nuevo Encargo de Diseño',
         pushBody: isUrgent
           ? `Te asignaron "${newRec.titulo}" (${newRec.cliente_empresa}). Este diseño debe hacerse con carácter de urgencia.`
@@ -795,7 +925,9 @@ async function handlePropuestaChange(payload) {
           : `🎨 *Nuevo Encargo de Diseño*\n*Propuesta:* ${newRec.titulo}\n*Cliente:* ${newRec.cliente_empresa}${limiteTxt}${descWaTxt}\n\n${footerHint}`,
         data: { type: 'propuesta', id: newRec.id }
       });
+    }
 
+    if (newRec.disenador_id) {
       // Otros líderes solo reciben Push informativo (cero WhatsApp por encargos creados por otro admin)
       const leadTargets = await resolveTargetProfiles({
         roles: LEADERSHIP_ROLES,
@@ -803,6 +935,7 @@ async function handlePropuestaChange(payload) {
       });
       await notifyProfiles({
         profiles: leadTargets,
+        excludeUserId: newRec.creado_por || null,
         pushTitle: isUrgent ? '🚨 Nueva Propuesta URGENTE' : '🎨 Nueva Propuesta Creada',
         pushBody: isUrgent
           ? `"${newRec.titulo}" (${newRec.cliente_empresa}) fue asignada a diseño con carácter de urgencia.`
@@ -833,15 +966,21 @@ async function handlePropuestaChange(payload) {
     const oldRec = Object.keys(rawOld).length > 1 ? rawOld : (propuestaCache.get(newRec.id) || {});
     cachePropuesta(newRec);
 
+    const actorId = await resolveActorId({
+      entityType: 'propuesta',
+      entityId: newRec.id
+    });
+
     // 1) Asignación / reasignación de diseñador
     if (newRec.disenador_id !== oldRec.disenador_id) {
-      if (newRec.disenador_id) {
+      if (newRec.disenador_id && newRec.disenador_id !== actorId) {
         const newDesigner = await getProfilesByIds([newRec.disenador_id]);
         const designerName = newDesigner[0]?.nombre || 'un diseñador';
         const isUrgent = newRec.prioridad === 'urgente';
         const limiteTxt = !isUrgent && newRec.fecha_limite ? `\n⏰ *Límite:* ${formatDateTimeVE(newRec.fecha_limite)}` : '';
         await notifyProfiles({
           profiles: newDesigner,
+          excludeUserId: actorId,
           pushTitle: isUrgent ? '🚨 Diseño URGENTE Asignado' : '🎨 Propuesta Asignada',
           pushBody: isUrgent
             ? `Te asignaron "${newRec.titulo}" (${newRec.cliente_empresa}). Este diseño debe hacerse con carácter de urgencia.`
@@ -852,11 +991,12 @@ async function handlePropuestaChange(payload) {
           data: { type: 'propuesta', id: newRec.id }
         });
 
-        // Avisar al solicitante (solo Push)
-        if (newRec.creado_por && newRec.creado_por !== newRec.disenador_id) {
+        // Avisar al solicitante (solo Push, nunca al mismo que asignó)
+        if (newRec.creado_por && newRec.creado_por !== newRec.disenador_id && newRec.creado_por !== actorId) {
           const creatorProfiles = await getProfilesByIds([newRec.creado_por]);
           await notifyProfiles({
             profiles: creatorProfiles,
+            excludeUserId: actorId,
             pushTitle: '🎨 Diseñador Asignado',
             pushBody: `${designerName} fue asignado a tu propuesta "${newRec.titulo}".`,
             waText: null,
@@ -865,10 +1005,11 @@ async function handlePropuestaChange(payload) {
         }
       }
 
-      if (oldRec.disenador_id) {
+      if (oldRec.disenador_id && oldRec.disenador_id !== actorId) {
         const oldDesigner = await getProfilesByIds([oldRec.disenador_id]);
         await notifyProfiles({
           profiles: oldDesigner,
+          excludeUserId: actorId,
           pushTitle: '🎨 Propuesta Reasignada',
           pushBody: `La propuesta "${newRec.titulo}" fue reasignada a otro diseñador.`,
           waText: null,
@@ -880,10 +1021,11 @@ async function handlePropuestaChange(payload) {
     // 2) Cambio de estado (evitando duplicado si ya lo cubrió propuesta_versiones)
     if (newRec.estado && newRec.estado !== oldRec.estado && shouldProcess(`prop-estado-${newRec.id}-${newRec.estado}`, 10000)) {
       if (newRec.estado === 'en_revision') {
-        if (newRec.creado_por && newRec.creado_por !== newRec.disenador_id) {
+        if (newRec.creado_por && newRec.creado_por !== newRec.disenador_id && newRec.creado_por !== actorId) {
           const creator = await getProfilesByIds([newRec.creado_por]);
           await notifyProfiles({
             profiles: creator,
+            excludeUserId: actorId,
             pushTitle: '👀 Diseño Listo para Revisión',
             pushBody: `"${newRec.titulo}" (${newRec.cliente_empresa}) espera tu revisión.`,
             waText: `👀 *Diseño Listo para Revisión*\nLa propuesta *"${newRec.titulo}"* para *${newRec.cliente_empresa}* fue enviada a revisión.\n\n_Entra a la app para aprobar o solicitar cambios._`,
@@ -892,20 +1034,22 @@ async function handlePropuestaChange(payload) {
         }
         const otherLeaders = await resolveTargetProfiles({
           roles: LEADERSHIP_ROLES,
-          excludeUserIds: [newRec.creado_por, newRec.disenador_id].filter(Boolean)
+          excludeUserIds: [newRec.creado_por, newRec.disenador_id, actorId].filter(Boolean)
         });
         await notifyProfiles({
           profiles: otherLeaders,
+          excludeUserId: actorId,
           pushTitle: '👀 Diseño Listo para Revisión',
           pushBody: `"${newRec.titulo}" (${newRec.cliente_empresa}) espera revisión.`,
           waText: null,
           data: { type: 'propuesta', id: newRec.id }
         });
       } else if (newRec.estado === 'cambios_solicitados') {
-        if (newRec.disenador_id) {
+        if (newRec.disenador_id && newRec.disenador_id !== actorId) {
           const designer = await getProfilesByIds([newRec.disenador_id]);
           await notifyProfiles({
             profiles: designer,
+            excludeUserId: actorId,
             pushTitle: '🔁 Cambios Solicitados en Diseño',
             pushBody: `Revisa las observaciones en "${newRec.titulo}".`,
             waText: `🔁 *Cambios Solicitados*\nSe solicitaron ajustes en *"${newRec.titulo}"* (${newRec.cliente_empresa}).\n\n_Revisa las indicaciones en Diseños._`,
@@ -913,10 +1057,11 @@ async function handlePropuestaChange(payload) {
           });
         }
       } else if (newRec.estado === 'aprobado_interno') {
-        if (newRec.disenador_id) {
+        if (newRec.disenador_id && newRec.disenador_id !== actorId) {
           const designer = await getProfilesByIds([newRec.disenador_id]);
           await notifyProfiles({
             profiles: designer,
+            excludeUserId: actorId,
             pushTitle: '✅ Propuesta Aprobada',
             pushBody: `Tu diseño "${newRec.titulo}" fue aprobado.`,
             waText: `✅ *Propuesta Aprobada*\nTu diseño *"${newRec.titulo}"* para *${newRec.cliente_empresa}* fue aprobado.`,
@@ -926,10 +1071,12 @@ async function handlePropuestaChange(payload) {
       } else if (newRec.estado === 'convertido_proyecto') {
         const targets = await resolveTargetProfiles({
           userIds: [newRec.disenador_id, newRec.creado_por].filter(Boolean),
-          roles: ['gerente_operaciones', 'asistente_operaciones']
+          roles: ['gerente_operaciones', 'asistente_operaciones'],
+          excludeUserIds: actorId ? [actorId] : []
         });
         await notifyProfiles({
           profiles: targets,
+          excludeUserId: actorId,
           pushTitle: '🚀 Diseño Pasó a Trabajo',
           pushBody: `"${newRec.titulo}" (${newRec.cliente_empresa}) se convirtió en trabajo de producción.`,
           waText: null,
@@ -937,10 +1084,12 @@ async function handlePropuestaChange(payload) {
         });
       } else if (newRec.estado === 'rechazado_cliente' || newRec.estado === 'rechazado' || newRec.estado === 'cancelado') {
         const targets = await resolveTargetProfiles({
-          userIds: [newRec.disenador_id, newRec.creado_por].filter(Boolean)
+          userIds: [newRec.disenador_id, newRec.creado_por].filter(Boolean),
+          excludeUserIds: actorId ? [actorId] : []
         });
         await notifyProfiles({
           profiles: targets,
+          excludeUserId: actorId,
           pushTitle: '🛑 Propuesta No Aprobada',
           pushBody: `"${newRec.titulo}" (${newRec.cliente_empresa}) fue marcada como no aprobada.`,
           waText: null,
@@ -949,7 +1098,7 @@ async function handlePropuestaChange(payload) {
       }
     }
 
-    // 3) Edición de detalles clave: WA solo al diseñador si se marca urgente o cambia fecha límite; resto solo Push
+    // 3) Edición de detalles clave: WA solo al diseñador si se marca urgente o cambia fecha límite (nunca al mismo actor)
     const edits = [];
     const becameUrgent = oldRec.prioridad !== 'urgente' && newRec.prioridad === 'urgente';
     const removedUrgent = oldRec.prioridad === 'urgente' && newRec.prioridad !== 'urgente';
@@ -972,10 +1121,11 @@ async function handlePropuestaChange(payload) {
       const detail = edits.join(' · ');
       const sendWaToDesigner = (becameUrgent || deadlineChanged) && Boolean(newRec.disenador_id);
 
-      if (newRec.disenador_id) {
+      if (newRec.disenador_id && newRec.disenador_id !== actorId) {
         const designer = await getProfilesByIds([newRec.disenador_id]);
         await notifyProfiles({
           profiles: designer,
+          excludeUserId: actorId,
           pushTitle: becameUrgent ? `🚨 Diseño URGENTE: ${newRec.titulo}` : `✏️ Propuesta Actualizada: ${newRec.titulo}`,
           pushBody: detail,
           waText: sendWaToDesigner
@@ -1235,10 +1385,16 @@ async function handleLevantamientoChange(payload) {
     const oldRec = Object.keys(rawOld).length > 1 ? rawOld : (levantamientoCache.get(newRec.id) || {});
     cacheLevantamiento(newRec);
 
-    if (newRec.responsable_id && newRec.responsable_id !== oldRec.responsable_id) {
+    const actorId = await resolveActorId({
+      entityType: 'levantamiento',
+      entityId: newRec.id
+    });
+
+    if (newRec.responsable_id && newRec.responsable_id !== oldRec.responsable_id && newRec.responsable_id !== actorId) {
       const respProfiles = await getProfilesByIds([newRec.responsable_id]);
       await notifyProfiles({
         profiles: respProfiles,
+        excludeUserId: actorId,
         pushTitle: '📋 Levantamiento Asignado',
         pushBody: `Fuiste asignado al levantamiento de "${newRec.cliente_empresa}".`,
         waText: `📋 *Levantamiento Asignado*\n*Cliente:* ${newRec.cliente_empresa}${newRec.medidas ? `\n📏 *Medidas:* ${newRec.medidas}` : ''}`,
@@ -1262,10 +1418,12 @@ async function handleLevantamientoChange(payload) {
     if (changedDetails && shouldProcess(`lev-upd-${newRec.id}`, 8000)) {
       const targets = await resolveTargetProfiles({
         userIds: [newRec.responsable_id, newRec.creado_por].filter(Boolean),
-        roles: ['gerente_operaciones', 'asistente_operaciones']
+        roles: ['gerente_operaciones', 'asistente_operaciones'],
+        excludeUserIds: actorId ? [actorId] : []
       });
       await notifyProfiles({
         profiles: targets,
+        excludeUserId: actorId,
         pushTitle: `📋 Levantamiento Actualizado: ${newRec.cliente_empresa}`,
         pushBody: `Se actualizaron medidas, fotos o notas en la hoja de "${newRec.cliente_empresa}".`,
         waText: null,
@@ -1361,7 +1519,8 @@ export function startRealtimeListeners() {
 
   // Un solo canal multiplexado para reducir conexiones simultáneas en Supabase Realtime (antes eran 7)
   subscribeWithRetry('backend-realtime-hub', (ch) => {
-    ch.on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'proyectos' }, handleProjectInsert)
+    ch.on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'audit_logs' }, handleAuditLogInsert)
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'proyectos' }, handleProjectInsert)
       .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'proyectos' }, handleProjectUpdate)
       .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'proyectos' }, handleProjectDelete)
       .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'comentarios' }, handleCommentInsert)

@@ -101,7 +101,7 @@ router.post(
       if (profErr) throw profErr;
 
       await notifyRoles({
-        roles: ['admin_rrhh', 'direccion_general'],
+        roles: ['admin_rrhh', 'direccion_general', 'master'],
         excludeUserId: req.user.id,
         pushTitle: '👤 Nuevo Usuario Registrado',
         pushBody: `${profile.nombre} fue dado de alta como ${cargo}.`,
@@ -237,7 +237,7 @@ router.delete(
       if (error) throw error;
 
       await notifyRoles({
-        roles: ['admin_rrhh', 'direccion_general'],
+        roles: ['admin_rrhh', 'direccion_general', 'master'],
         excludeUserId: req.user.id,
         pushTitle: '🗑️ Usuario Eliminado',
         pushBody: `${target.nombre} (${target.cargo}) fue eliminado del sistema.`,

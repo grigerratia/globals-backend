@@ -722,7 +722,7 @@ async function processBufferedMessages(chatKey) {
         console.error('[BOT] Error guardando lead en Supabase:', insertErr.message);
         // Avisar al equipo comercial aunque falte la tabla leads para nunca perder un cliente
         await notifyRoles({
-          roles: ['director_comercial', 'direccion_general', 'gerente_operaciones'],
+          roles: ['director_comercial', 'direccion_general', 'gerente_operaciones', 'master'],
           pushTitle: '📩 Solicitud WhatsApp (revisar)',
           pushBody: `${empresa} (${contacto} · ${telefonoFinal}): ${titulo}`,
           waText: `📩 *Nueva Solicitud de Cliente (WhatsApp)*\n*Trabajo:* ${titulo}\n*Empresa:* ${empresa}\n*Contacto:* ${contacto}\n*Teléfono:* ${telefonoFinal}\n*Detalle:* ${notasFinales}`
@@ -732,7 +732,7 @@ async function processBufferedMessages(chatKey) {
         console.log('[BOT] Lead guardado desde WhatsApp:', createdLead.id, titulo);
 
         await notifyRoles({
-          roles: ['director_comercial', 'direccion_general', 'gerente_operaciones'],
+          roles: ['director_comercial', 'direccion_general', 'gerente_operaciones', 'master'],
           pushTitle: `📩 Nuevo Lead: ${empresa}`,
           pushBody: `${contacto} (${telefonoFinal}) solicita: ${titulo}`,
           waText: `📩 *Nuevo Lead por WhatsApp*\n*Trabajo:* ${titulo}\n*Empresa:* ${empresa}\n*Contacto:* ${contacto}\n*Teléfono:* ${telefonoFinal}\n*Detalle:* ${notasFinales}\n\n_Revísalo en la sección Leads de la app._`,
