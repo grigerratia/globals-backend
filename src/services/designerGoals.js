@@ -54,7 +54,11 @@ export async function getDesignerGoalsConfig() {
     activo: true
   };
 
-  await supabase.from('designer_goals_config').upsert(fallback).catch(() => {});
+  try {
+    await supabase.from('designer_goals_config').upsert(fallback);
+  } catch {
+    // ignorar si aún no existe la tabla
+  }
   return fallback;
 }
 
