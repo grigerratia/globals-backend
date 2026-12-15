@@ -8,7 +8,8 @@ import { isWhatsAppConnected } from '../services/whatsapp.js';
 import {
   getSystemConfig,
   updateSystemConfig,
-  testConfiguredAiModels
+  testConfiguredAiModels,
+  discoverActiveAiModels
 } from '../services/systemConfig.js';
 
 const router = Router();
@@ -291,6 +292,18 @@ router.post('/system-config/test-ai', requireAuth, async (req, res) => {
   try {
     const results = await testConfiguredAiModels(req.body || null);
     return res.json({ ok: true, results });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+router.get('/system-config/discover-ai', requireAuth, async (req, res) => {
+  if (req.user.rol !== 'master') {
+    return res.status(403).json({ error: 'Solo Masterusuario puede consultar modelos activos.' });
+  }
+  try {
+    const providers = await discoverActiveAiModels();
+    return res.json({ ok: true, providers });
   } catch (err) {
     return res.status(500).json({ error: err.message });
   }

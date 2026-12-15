@@ -8,7 +8,11 @@ import {
   dispatchDesignerGoalsReport
 } from './designerGoals.js';
 import { destroyCloudinaryItems } from '../routes/media.routes.js';
-import { getSystemConfig } from './systemConfig.js';
+import {
+  getSystemConfig,
+  getGeminiLowThinkingConfig,
+  isThinkingConfigError
+} from './systemConfig.js';
 
 const sessions = new Map();
 const SESSION_TTL_MS = 20 * 60 * 1000;
@@ -695,22 +699,39 @@ async function callModelCascade({ systemInstruction, history, userMessage }) {
         if (current.provider === 'google') {
           if (env.geminiKeys.length === 0) break;
           const genAI = new GoogleGenerativeAI(env.geminiKeys[googleKeyIndex]);
-          const model = genAI.getGenerativeModel(
-            {
-              model: current.id,
-              systemInstruction,
-              generationConfig: { responseMimeType: 'application/json' }
-            },
-            { timeout: timeoutMs }
-          );
-
           const geminiHistory = history.map((h) => ({
             role: h.role === 'assistant' ? 'model' : 'user',
             parts: [{ text: h.content }]
           }));
 
-          const chat = model.startChat({ history: geminiHistory });
-          const res = await withTimeout(chat.sendMessage(userMessage), timeoutMs, `Timeout ${current.id}`);
+          const runGemini = async (includeThinking) => {
+            const generationConfig = {
+              responseMimeType: 'application/json',
+              ...(includeThinking ? getGeminiLowThinkingConfig(current.id) : {})
+            };
+            const model = genAI.getGenerativeModel(
+              {
+                model: current.id,
+                systemInstruction,
+                generationConfig
+              },
+              { timeout: timeoutMs }
+            );
+            const chat = model.startChat({ history: geminiHistory });
+            return withTimeout(chat.sendMessage(userMessage), timeoutMs, `Timeout ${current.id}`);
+          };
+
+          const hasLowThinking = Object.keys(getGeminiLowThinkingConfig(current.id)).length > 0;
+          let res;
+          try {
+            res = await runGemini(hasLowThinking);
+          } catch (gErr) {
+            if (hasLowThinking && isThinkingConfigError(gErr?.message)) {
+              res = await runGemini(false);
+            } else {
+              throw gErr;
+            }
+          }
           console.log(`[DINAMO] OK ${current.id} en ${Date.now() - t0}ms`);
           return { text: res.response.text(), model: current.id };
         }

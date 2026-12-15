@@ -1,6 +1,10 @@
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import { env } from '../config/env.js';
-import { getSystemConfig } from './systemConfig.js';
+import {
+  getSystemConfig,
+  getGeminiLowThinkingConfig,
+  isThinkingConfigError
+} from './systemConfig.js';
 
 const globalAiRequests = [];
 const MAX_RPM = 12;
@@ -68,31 +72,34 @@ export async function generateWithCascade({
           if (env.geminiKeys.length === 0) break;
           const apiKey = env.geminiKeys[currentGoogleKeyIndex];
           const genAI = new GoogleGenerativeAI(apiKey);
-          const generationConfig = {
-            ...(jsonMode ? { responseMimeType: 'application/json' } : {}),
-            ...(maxTokens ? { maxOutputTokens: maxTokens } : {})
-          };
 
-          const model = genAI.getGenerativeModel({
-            model: currentModel.id,
-            ...(systemInstruction ? { systemInstruction } : {}),
-            ...(Object.keys(generationConfig).length > 0 ? { generationConfig } : {})
-          });
-
-          if (history.length > 0) {
-            const chat = model.startChat({ history });
-            const result = await withTimeout(
-              chat.sendMessage(prompt),
-              effectiveTimeoutMs,
-              `Gemini ${currentModel.id} timeout`
-            );
-            const updatedHistory = await chat.getHistory();
-            return {
-              text: result.response.text(),
-              model: currentModel.id,
-              history: updatedHistory
+          const runGeminiCascade = async (includeThinking) => {
+            const generationConfig = {
+              ...(jsonMode ? { responseMimeType: 'application/json' } : {}),
+              ...(maxTokens ? { maxOutputTokens: maxTokens } : {}),
+              ...(includeThinking ? getGeminiLowThinkingConfig(currentModel.id) : {})
             };
-          } else {
+
+            const model = genAI.getGenerativeModel({
+              model: currentModel.id,
+              ...(systemInstruction ? { systemInstruction } : {}),
+              ...(Object.keys(generationConfig).length > 0 ? { generationConfig } : {})
+            });
+
+            if (history.length > 0) {
+              const chat = model.startChat({ history });
+              const result = await withTimeout(
+                chat.sendMessage(prompt),
+                effectiveTimeoutMs,
+                `Gemini ${currentModel.id} timeout`
+              );
+              const updatedHistory = await chat.getHistory();
+              return {
+                text: result.response.text(),
+                model: currentModel.id,
+                history: updatedHistory
+              };
+            }
             const result = await withTimeout(
               model.generateContent(prompt),
               effectiveTimeoutMs,
@@ -107,6 +114,16 @@ export async function generateWithCascade({
                 { role: 'model', parts: [{ text }] }
               ]
             };
+          };
+
+          const hasLowThinking = Object.keys(getGeminiLowThinkingConfig(currentModel.id)).length > 0;
+          try {
+            return await runGeminiCascade(hasLowThinking);
+          } catch (gErr) {
+            if (hasLowThinking && isThinkingConfigError(gErr?.message)) {
+              return await runGeminiCascade(false);
+            }
+            throw gErr;
           }
         }
 

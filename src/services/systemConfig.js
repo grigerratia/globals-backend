@@ -6,8 +6,8 @@ const CACHE_TTL_MS = 60_000;
 
 export const DEFAULT_SYSTEM_CONFIG = {
   gemini_models: [
-    'gemini-3.5-flash-lite',
     'gemini-3.1-flash-lite',
+    'gemini-3.5-flash-lite',
     'gemini-3.6-flash',
     'gemini-3.8-flash',
     'gemini-4-hydrogen'
@@ -18,8 +18,9 @@ export const DEFAULT_SYSTEM_CONFIG = {
     'command-r7b-12-2024'
   ],
   groq_models: [
-    'llama-3.3-70b-versatile',
-    'llama-3.1-8b-instant'
+    'openai/gpt-oss-20b',
+    'openai/gpt-oss-120b',
+    'qwen/qwen3.8-27b'
   ],
   gemini_tts_model: process.env.GEMINI_TTS_MODEL || 'gemini-3.8-flash-lite-tts',
   gemini_tts_voice: 'Puck',
@@ -36,7 +37,13 @@ export const DEFAULT_SYSTEM_CONFIG = {
 let cachedConfig = null;
 let cachedAt = 0;
 
-function sanitizeModelList(value, fallback) {
+function isValidModelId(value) {
+  if (!value || value.length > 120) return false;
+  if (value.includes('..') || value.startsWith('/') || value.endsWith('/')) return false;
+  return /^[a-zA-Z0-9._:/-]+$/.test(value);
+}
+
+function sanitizeModelList(value, fallback, { allowEmpty = false } = {}) {
   let items = [];
   if (Array.isArray(value)) {
     items = value;
@@ -46,11 +53,16 @@ function sanitizeModelList(value, fallback) {
     return [...fallback];
   }
 
+  const rawNonEmpty = items.map((v) => String(v || '').trim()).filter(Boolean);
+  if (rawNonEmpty.length === 0) {
+    return allowEmpty ? [] : [...fallback];
+  }
+
   const cleaned = [
     ...new Set(
-      items
-        .map((v) => String(v || '').trim().replace(/^models\//i, ''))
-        .filter((v) => /^[a-zA-Z0-9._-]+$/.test(v))
+      rawNonEmpty
+        .map((v) => v.replace(/^models\//i, ''))
+        .filter((v) => isValidModelId(v))
     )
   ];
 
@@ -59,7 +71,22 @@ function sanitizeModelList(value, fallback) {
 
 function sanitizeModelId(value, fallback) {
   const clean = String(value || '').trim().replace(/^models\//i, '');
-  return /^[a-zA-Z0-9._-]+$/.test(clean) ? clean : fallback;
+  return isValidModelId(clean) ? clean : fallback;
+}
+
+export function getGeminiLowThinkingConfig(modelId = '') {
+  const id = String(modelId || '').toLowerCase();
+  if (/gemini-(3|4)/i.test(id)) {
+    return { thinkingConfig: { thinkingLevel: 'LOW' } };
+  }
+  if (/gemini-2\.5/i.test(id)) {
+    return { thinkingConfig: { thinkingBudget: 0 } };
+  }
+  return {};
+}
+
+export function isThinkingConfigError(message = '') {
+  return /thinking|thinking_config|thinkingLevel|thinkingBudget/i.test(String(message || ''));
 }
 
 function sanitizeFontSize(val, fallback = 16) {
@@ -89,8 +116,8 @@ export function mergeWithDefaults(raw = {}) {
 
   return {
     gemini_models: sanitizeModelList(src.gemini_models, DEFAULT_SYSTEM_CONFIG.gemini_models),
-    cohere_models: sanitizeModelList(src.cohere_models, DEFAULT_SYSTEM_CONFIG.cohere_models),
-    groq_models: sanitizeModelList(src.groq_models, DEFAULT_SYSTEM_CONFIG.groq_models),
+    cohere_models: sanitizeModelList(src.cohere_models, DEFAULT_SYSTEM_CONFIG.cohere_models, { allowEmpty: true }),
+    groq_models: sanitizeModelList(src.groq_models, DEFAULT_SYSTEM_CONFIG.groq_models, { allowEmpty: true }),
     gemini_tts_model: sanitizeModelId(src.gemini_tts_model, DEFAULT_SYSTEM_CONFIG.gemini_tts_model),
     gemini_tts_voice: sanitizeModelId(src.gemini_tts_voice, DEFAULT_SYSTEM_CONFIG.gemini_tts_voice),
     gemini_transcribe_model: sanitizeModelId(
@@ -177,133 +204,270 @@ export async function updateSystemConfig(partial = {}, updatedBy = null) {
   return next;
 }
 
+export async function testSingleAiModel({ provider, id, timeoutMs = 10000 }) {
+  const cleanProvider = String(provider || '').toLowerCase().trim();
+  const cleanId = String(id || '').trim().replace(/^models\//i, '');
+  const effTimeout = Math.max(5000, Math.min(20000, Number(timeoutMs) || 10000));
+  const timeoutLabel = `Timeout (>${Math.round(effTimeout / 1000)}s)`;
+
+  if (!isValidModelId(cleanId)) {
+    return {
+      id: cleanId || '(vacío)',
+      provider: cleanProvider || 'unknown',
+      ok: false,
+      latencyMs: 0,
+      detail: 'Nombre de modelo inválido'
+    };
+  }
+
+  if (cleanProvider === 'google') {
+    const key = env.geminiKeys[0];
+    if (!key) {
+      return { id: cleanId, provider: 'google', ok: false, latencyMs: 0, detail: 'Falta GEMINI_API_KEY' };
+    }
+    const t0 = Date.now();
+    const runGoogleFetch = async (includeThinking) => {
+      const generationConfig = {
+        responseMimeType: 'application/json',
+        ...(includeThinking ? getGeminiLowThinkingConfig(cleanId) : {})
+      };
+      const r = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cleanId)}:generateContent?key=${key}`,
+        {
+          method: 'POST',
+          signal: AbortSignal.timeout(effTimeout),
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{ role: 'user', parts: [{ text: 'Responde solo JSON: {"ok":true}' }] }],
+            generationConfig
+          })
+        }
+      );
+      const d = await r.json().catch(() => ({}));
+      return { r, d };
+    };
+
+    try {
+      const hasLowThinking = Object.keys(getGeminiLowThinkingConfig(cleanId)).length > 0;
+      let { r, d } = await runGoogleFetch(hasLowThinking);
+      if (!r.ok && hasLowThinking && r.status === 400 && isThinkingConfigError(d?.error?.message)) {
+        ({ r, d } = await runGoogleFetch(false));
+      }
+      return {
+        id: cleanId,
+        provider: 'google',
+        ok: r.ok,
+        latencyMs: Date.now() - t0,
+        detail: r.ok ? 'Disponible' : (d?.error?.message || `HTTP ${r.status}`).slice(0, 120)
+      };
+    } catch (err) {
+      return {
+        id: cleanId,
+        provider: 'google',
+        ok: false,
+        latencyMs: Date.now() - t0,
+        detail: err.name === 'TimeoutError' ? timeoutLabel : err.message
+      };
+    }
+  }
+
+  if (cleanProvider === 'cohere') {
+    if (!env.cohereApiKey) {
+      return { id: cleanId, provider: 'cohere', ok: false, latencyMs: 0, detail: 'Falta COHERE_API_KEY' };
+    }
+    const t0 = Date.now();
+    try {
+      const r = await fetch('https://api.cohere.com/v1/chat', {
+        method: 'POST',
+        signal: AbortSignal.timeout(effTimeout),
+        headers: {
+          Authorization: `Bearer ${env.cohereApiKey}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          model: cleanId,
+          message: 'Responde solo: ok'
+        })
+      });
+      const d = await r.json().catch(() => ({}));
+      return {
+        id: cleanId,
+        provider: 'cohere',
+        ok: r.ok,
+        latencyMs: Date.now() - t0,
+        detail: r.ok ? 'Disponible' : (d?.message || `HTTP ${r.status}`).slice(0, 120)
+      };
+    } catch (err) {
+      return {
+        id: cleanId,
+        provider: 'cohere',
+        ok: false,
+        latencyMs: Date.now() - t0,
+        detail: err.name === 'TimeoutError' ? timeoutLabel : err.message
+      };
+    }
+  }
+
+  if (cleanProvider === 'groq') {
+    if (!env.groqApiKey) {
+      return { id: cleanId, provider: 'groq', ok: false, latencyMs: 0, detail: 'Falta GROQ_API_KEY' };
+    }
+    const t0 = Date.now();
+    try {
+      const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST',
+        signal: AbortSignal.timeout(effTimeout),
+        headers: {
+          Authorization: `Bearer ${env.groqApiKey}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          model: cleanId,
+          messages: [{ role: 'user', content: 'Responde solo: ok' }],
+          max_tokens: 32
+        })
+      });
+      const d = await r.json().catch(() => ({}));
+      return {
+        id: cleanId,
+        provider: 'groq',
+        ok: r.ok,
+        latencyMs: Date.now() - t0,
+        detail: r.ok ? 'Disponible' : (d?.error?.message || `HTTP ${r.status}`).slice(0, 120)
+      };
+    } catch (err) {
+      return {
+        id: cleanId,
+        provider: 'groq',
+        ok: false,
+        latencyMs: Date.now() - t0,
+        detail: err.name === 'TimeoutError' ? timeoutLabel : err.message
+      };
+    }
+  }
+
+  return {
+    id: cleanId,
+    provider: cleanProvider || 'unknown',
+    ok: false,
+    latencyMs: 0,
+    detail: 'Proveedor no soportado'
+  };
+}
+
 export async function testConfiguredAiModels(overridePartial = null) {
   const base = await getSystemConfig();
   const cfg = overridePartial ? mergeWithDefaults({ ...base, ...overridePartial }) : base;
+  const timeoutMs = Math.max(8000, Math.min(15000, (cfg.ai_timeout_seconds || 10) * 1000));
 
-  const checks = [];
+  if (overridePartial?.single?.provider && overridePartial?.single?.id) {
+    const one = await testSingleAiModel({
+      provider: overridePartial.single.provider,
+      id: overridePartial.single.id,
+      timeoutMs
+    });
+    return [one];
+  }
 
-  if (env.geminiKeys[0]) {
+  // Corremos cada proveedor en paralelo entre sí, y secuencialmente dentro de cada proveedor
+  // para evitar saturación simultánea sobre una misma API key gratuita.
+  const runSequential = async (provider, ids = []) => {
+    const out = [];
+    for (const id of ids) {
+      out.push(await testSingleAiModel({ provider, id, timeoutMs }));
+    }
+    return out;
+  };
+
+  const [googleRes, cohereRes, groqRes] = await Promise.all([
+    env.geminiKeys[0] ? runSequential('google', cfg.gemini_models) : Promise.resolve([]),
+    env.cohereApiKey ? runSequential('cohere', cfg.cohere_models) : Promise.resolve([]),
+    env.groqApiKey ? runSequential('groq', cfg.groq_models) : Promise.resolve([])
+  ]);
+
+  return [...googleRes, ...cohereRes, ...groqRes];
+}
+
+export async function discoverActiveAiModels() {
+  const discoverGoogle = async () => {
     const key = env.geminiKeys[0];
-    for (const id of cfg.gemini_models) {
-      checks.push(
-        (async () => {
-          const t0 = Date.now();
-          try {
-            const r = await fetch(
-              `https://generativelanguage.googleapis.com/v1beta/models/${id}:generateContent?key=${key}`,
-              {
-                method: 'POST',
-                signal: AbortSignal.timeout(7000),
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  contents: [{ role: 'user', parts: [{ text: 'Responde solo JSON: {"ok":true}' }] }],
-                  generationConfig: { responseMimeType: 'application/json' }
-                })
-              }
-            );
-            const d = await r.json().catch(() => ({}));
-            return {
-              id,
-              provider: 'google',
-              ok: r.ok,
-              latencyMs: Date.now() - t0,
-              detail: r.ok ? 'Disponible' : (d?.error?.message || `HTTP ${r.status}`).slice(0, 110)
-            };
-          } catch (err) {
-            return {
-              id,
-              provider: 'google',
-              ok: false,
-              latencyMs: Date.now() - t0,
-              detail: err.name === 'TimeoutError' ? 'Timeout (>7s)' : err.message
-            };
-          }
-        })()
+    if (!key) return { ok: false, models: [], error: 'Falta GEMINI_API_KEY' };
+    try {
+      const r = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models?key=${key}&pageSize=100`,
+        { signal: AbortSignal.timeout(8000) }
       );
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        return { ok: false, models: [], error: (d?.error?.message || `HTTP ${r.status}`).slice(0, 120) };
+      }
+      const excludeRe = /(embedding|imagen|veo|aqa|bison|gecko|tts|transcribe|audio|live|robotics|computer-use)/i;
+      const models = (d.models || [])
+        .filter((m) => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
+        .map((m) => ({
+          id: String(m.name || '').replace(/^models\//i, ''),
+          label: m.displayName || ''
+        }))
+        .filter((m) => m.id && isValidModelId(m.id) && !excludeRe.test(m.id))
+        .sort((a, b) => b.id.localeCompare(a.id));
+      return { ok: true, models, error: null };
+    } catch (err) {
+      return { ok: false, models: [], error: err.name === 'TimeoutError' ? 'Timeout consultando Google' : err.message };
     }
-  }
+  };
 
-  if (env.cohereApiKey) {
-    for (const id of cfg.cohere_models) {
-      checks.push(
-        (async () => {
-          const t0 = Date.now();
-          try {
-            const r = await fetch('https://api.cohere.com/v1/chat', {
-              method: 'POST',
-              signal: AbortSignal.timeout(7000),
-              headers: {
-                Authorization: `Bearer ${env.cohereApiKey}`,
-                'Content-Type': 'application/json'
-              },
-              body: JSON.stringify({
-                model: id,
-                message: 'Responde solo: ok'
-              })
-            });
-            const d = await r.json().catch(() => ({}));
-            return {
-              id,
-              provider: 'cohere',
-              ok: r.ok,
-              latencyMs: Date.now() - t0,
-              detail: r.ok ? 'Disponible' : (d?.message || `HTTP ${r.status}`).slice(0, 110)
-            };
-          } catch (err) {
-            return {
-              id,
-              provider: 'cohere',
-              ok: false,
-              latencyMs: Date.now() - t0,
-              detail: err.name === 'TimeoutError' ? 'Timeout (>7s)' : err.message
-            };
-          }
-        })()
-      );
+  const discoverCohere = async () => {
+    if (!env.cohereApiKey) return { ok: false, models: [], error: 'Falta COHERE_API_KEY' };
+    try {
+      const r = await fetch('https://api.cohere.com/v1/models?endpoint=chat&page_size=50', {
+        signal: AbortSignal.timeout(8000),
+        headers: { Authorization: `Bearer ${env.cohereApiKey}` }
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        return { ok: false, models: [], error: (d?.message || `HTTP ${r.status}`).slice(0, 120) };
+      }
+      const models = (d.models || [])
+        .filter((m) => !m.endpoints || m.endpoints.includes('chat'))
+        .map((m) => ({ id: String(m.name || '').trim(), label: '' }))
+        .filter((m) => m.id && isValidModelId(m.id) && !/embed|rerank/i.test(m.id));
+      return { ok: true, models, error: null };
+    } catch (err) {
+      return { ok: false, models: [], error: err.name === 'TimeoutError' ? 'Timeout consultando Cohere' : err.message };
     }
-  }
+  };
 
-  if (env.groqApiKey) {
-    for (const id of cfg.groq_models) {
-      checks.push(
-        (async () => {
-          const t0 = Date.now();
-          try {
-            const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-              method: 'POST',
-              signal: AbortSignal.timeout(7000),
-              headers: {
-                Authorization: `Bearer ${env.groqApiKey}`,
-                'Content-Type': 'application/json'
-              },
-              body: JSON.stringify({
-                model: id,
-                messages: [{ role: 'user', content: 'Responde solo: ok' }],
-                max_tokens: 10
-              })
-            });
-            const d = await r.json().catch(() => ({}));
-            return {
-              id,
-              provider: 'groq',
-              ok: r.ok,
-              latencyMs: Date.now() - t0,
-              detail: r.ok ? 'Disponible' : (d?.error?.message || `HTTP ${r.status}`).slice(0, 110)
-            };
-          } catch (err) {
-            return {
-              id,
-              provider: 'groq',
-              ok: false,
-              latencyMs: Date.now() - t0,
-              detail: err.name === 'TimeoutError' ? 'Timeout (>7s)' : err.message
-            };
-          }
-        })()
-      );
+  const discoverGroq = async () => {
+    if (!env.groqApiKey) return { ok: false, models: [], error: 'Falta GROQ_API_KEY' };
+    try {
+      const r = await fetch('https://api.groq.com/openai/v1/models', {
+        signal: AbortSignal.timeout(8000),
+        headers: { Authorization: `Bearer ${env.groqApiKey}` }
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        return { ok: false, models: [], error: (d?.error?.message || `HTTP ${r.status}`).slice(0, 120) };
+      }
+      const excludeRe = /(whisper|tts|playai|guard|prompt-guard|safeguard|orpheus)/i;
+      const models = (d.data || [])
+        .filter((m) => m.active !== false)
+        .map((m) => ({
+          id: String(m.id || '').trim(),
+          label: m.owned_by || ''
+        }))
+        .filter((m) => m.id && isValidModelId(m.id) && !excludeRe.test(m.id))
+        .sort((a, b) => a.id.localeCompare(b.id));
+      return { ok: true, models, error: null };
+    } catch (err) {
+      return { ok: false, models: [], error: err.name === 'TimeoutError' ? 'Timeout consultando Groq' : err.message };
     }
-  }
+  };
 
-  return Promise.all(checks);
+  const [google, cohere, groq] = await Promise.all([
+    discoverGoogle(),
+    discoverCohere(),
+    discoverGroq()
+  ]);
+
+  return { google, cohere, groq };
 }
