@@ -82,7 +82,7 @@ Devuelve SOLO un objeto JSON válido con esta estructura:
 router.post(
   '/coo-report',
   requireAuth,
-  requireRole('direccion_general', 'director_comercial', 'gerente_operaciones', 'asistente_operaciones'),
+  requireRole('direccion_general', 'director_comercial', 'gerente_operaciones', 'admin_rrhh'),
   async (req, res) => {
     try {
       if (!checkAiRateLimit()) {

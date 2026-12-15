@@ -126,14 +126,20 @@ router.post(
 router.get(
   '/api/goals/designers',
   requireAuth,
-  requireRole('direccion_general', 'director_comercial', 'gerente_operaciones', 'asistente_operaciones', 'disenador'),
-  async (_req, res) => {
+  requireRole('direccion_general', 'director_comercial', 'gerente_operaciones', 'admin_rrhh', 'disenador'),
+  async (req, res) => {
     try {
+      const isAdmin = ['master', 'direccion_general', 'director_comercial', 'gerente_operaciones', 'admin_rrhh'].includes(
+        req.user?.rol
+      );
       const [progress, historial] = await Promise.all([
         computeDesignerGoalsProgress(),
-        getRecentGoalReports(5)
+        isAdmin ? getRecentGoalReports(5) : Promise.resolve([])
       ]);
-      res.json({ ...progress, historial });
+      const resumen = isAdmin
+        ? progress.resumen
+        : (progress.resumen || []).filter((r) => String(r.id) === String(req.user?.id));
+      res.json({ ...progress, resumen, historial });
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
