@@ -626,6 +626,10 @@ REGLAS:
   2. Para días concretos usa la fecha YYYY-MM-DD exacta del CALENDARIO EXACTO.
   3. Para fechas ambiguas ("la semana que viene", "en dos semanas", "próximo mes") usa el MIÉRCOLES del CALENDARIO EXACTO.
   4. Solo el creador (es_creador: true) puede editar o eliminar un pendiente; el asignado solo puede marcarlo completado.
+- EN LEVANTAMIENTOS (POR ENCARGO):
+  1. Los admins y master pueden crear levantamientos para llenarlos ellos mismos O encargarlos a cualquier persona del Equipo usando responsable_id y responsable_nombre (ej: "Encárgale a Juan el levantamiento de Farmatodo en el centro" -> crear_levantamiento con responsable_id/responsable_nombre de Juan, cliente_empresa: "Farmatodo", ubicacion: "Centro").
+  2. Al crear o reasignar un levantamiento a otra persona del Equipo, el sistema le enviará automáticamente Push y WhatsApp con los datos del sitio para que lo llene en campo.
+  3. Usa "editar_levantamiento" para reasignar responsable o actualizar medidas, ubicación, contacto, materiales o notas de un levantamiento existente.
 
 HERRAMIENTAS:
 1. "mover_proyecto": { "proyecto_id": "uuid"|null, "titulo": string|null, "nuevo_estado": "columna", "motivo": string|null }
@@ -642,18 +646,19 @@ HERRAMIENTAS:
   - Para la fecha usa el CALENDARIO EXACTO (YYYY-MM-DD o YYYY-MM-DDTHH:mm si indican hora). Si dicen "urgente" sin fecha, envía prioridad: "urgente", fecha_limite: null, dias_limite: null. Si no mencionan ni fecha ni urgencia, envía fecha_limite: null y dias_limite: 2.
 11. "editar_propuesta": { "propuesta_id": "uuid"|null, "titulo_actual": string|null, "titulo": string|null, "cliente_empresa": string|null, "cliente_contacto": string|null, "cliente_telefono": string|null, "ubicacion": string|null, "descripcion": string|null, "prioridad": "baja"|"normal"|"alta"|"urgente"|null, "disenador_id": "uuid"|null, "disenador_nombre": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|"null"|null }
 12. "crear_levantamiento": { "cliente_empresa": "string", "tipo_trabajo": string|null, "medidas": string|null, "ubicacion": string|null, "cliente_nombre": string|null, "cliente_telefono": string|null, "materiales_sugeridos": string|null, "notas": string|null, "responsable_id": "uuid"|null, "responsable_nombre": string|null }
-13. "levantamiento_a_propuesta": { "levantamiento_id": "uuid"|null, "cliente_empresa": string|null, "disenador_id": "uuid"|null, "disenador_nombre": string|null }
-14. "levantamiento_a_proyecto": { "levantamiento_id": "uuid"|null, "cliente_empresa": string|null, "columna_destino": string|null }
-15. "crear_lead": { "titulo": "string", "cliente_empresa": string|null, "cliente_nombre": string|null, "cliente_telefono": string|null, "notas": string|null }
-16. "actualizar_lead": { "lead_id": "uuid"|null, "query": string|null, "estado": "nuevo"|"contactado"|null, "notas": string|null }
-17. "lead_a_levantamiento": { "lead_id": "uuid"|null, "query": string|null }
-18. "lead_a_proyecto": { "lead_id": "uuid"|null, "query": string|null, "columna_destino": string|null }
-19. "configurar_meta_diseno": { "meta_cantidad": number|null, "periodo_dias": number|null, "activo": boolean|null, "reiniciar_periodo": boolean }
-20. "enviar_reporte_metas": {}
-21. "crear_pendiente": { "titulo": "string", "descripcion": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|null, "dias_limite": number|null, "responsable_id": "uuid"|null, "responsable_nombre": string|null, "levantamiento_id": "uuid"|null, "levantamiento_cliente": string|null }
-22. "completar_pendiente": { "pendiente_id": "uuid"|null, "titulo": string|null, "completado": boolean }
-23. "editar_pendiente": { "pendiente_id": "uuid"|null, "titulo_actual": string|null, "titulo": string|null, "descripcion": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|"null"|null, "dias_limite": number|null, "responsable_id": "uuid"|"self"|null, "responsable_nombre": string|null, "levantamiento_id": "uuid"|"null"|null, "levantamiento_cliente": string|null }
-24. "eliminar_pendiente": { "pendiente_id": "uuid"|null, "titulo": string|null }
+13. "editar_levantamiento": { "levantamiento_id": "uuid"|null, "cliente_empresa_actual": string|null, "cliente_empresa": string|null, "tipo_trabajo": string|null, "medidas": string|null, "ubicacion": string|null, "cliente_nombre": string|null, "cliente_telefono": string|null, "materiales_sugeridos": string|null, "notas": string|null, "responsable_id": "uuid"|null, "responsable_nombre": string|null }
+14. "levantamiento_a_propuesta": { "levantamiento_id": "uuid"|null, "cliente_empresa": string|null, "disenador_id": "uuid"|null, "disenador_nombre": string|null }
+15. "levantamiento_a_proyecto": { "levantamiento_id": "uuid"|null, "cliente_empresa": string|null, "columna_destino": string|null }
+16. "crear_lead": { "titulo": "string", "cliente_empresa": string|null, "cliente_nombre": string|null, "cliente_telefono": string|null, "notas": string|null }
+17. "actualizar_lead": { "lead_id": "uuid"|null, "query": string|null, "estado": "nuevo"|"contactado"|null, "notas": string|null }
+18. "lead_a_levantamiento": { "lead_id": "uuid"|null, "query": string|null, "responsable_id": "uuid"|null, "responsable_nombre": string|null }
+19. "lead_a_proyecto": { "lead_id": "uuid"|null, "query": string|null, "columna_destino": string|null }
+20. "configurar_meta_diseno": { "meta_cantidad": number|null, "periodo_dias": number|null, "activo": boolean|null, "reiniciar_periodo": boolean }
+21. "enviar_reporte_metas": {}
+22. "crear_pendiente": { "titulo": "string", "descripcion": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|null, "dias_limite": number|null, "responsable_id": "uuid"|null, "responsable_nombre": string|null, "levantamiento_id": "uuid"|null, "levantamiento_cliente": string|null }
+23. "completar_pendiente": { "pendiente_id": "uuid"|null, "titulo": string|null, "completado": boolean }
+24. "editar_pendiente": { "pendiente_id": "uuid"|null, "titulo_actual": string|null, "titulo": string|null, "descripcion": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|"null"|null, "dias_limite": number|null, "responsable_id": "uuid"|"self"|null, "responsable_nombre": string|null, "levantamiento_id": "uuid"|"null"|null, "levantamiento_cliente": string|null }
+25. "eliminar_pendiente": { "pendiente_id": "uuid"|null, "titulo": string|null }
 
 DATOS EN VIVO:
 - Resumen rápido: ${JSON.stringify(snapshot.resumen)}
@@ -793,6 +798,9 @@ async function callModelCascade({ systemInstruction, history, userMessage }) {
 async function executeTool(tool, user, snapshot) {
   const name = tool?.name;
   const args = tool?.args || {};
+  const isAdminUser = ['master', 'direccion_general', 'director_comercial', 'gerente_operaciones', 'admin_rrhh'].includes(
+    String(user?.rol || '').toLowerCase()
+  );
   console.log(`[DINAMO] Ejecutando tool "${name}"`, JSON.stringify(args));
 
   if (name === 'mover_proyecto') {
@@ -848,6 +856,9 @@ async function executeTool(tool, user, snapshot) {
   }
 
   if (name === 'crear_proyecto') {
+    if (!isAdminUser) {
+      return { reply: 'Solo los administradores y el master pueden crear trabajos.', mutated: false };
+    }
     const estado = args.estado || snapshot.columnas[0] || 'Levantamiento Técnico';
     const notas = (args.notas || '').trim();
     const encargados = buildDefaultLeaders(snapshot.profiles);
@@ -1248,15 +1259,27 @@ async function executeTool(tool, user, snapshot) {
   }
 
   if (name === 'crear_levantamiento') {
+    if (!isAdminUser) {
+      return { reply: 'Solo los administradores y el master pueden crear o encargar levantamientos.', mutated: false };
+    }
     const empresa = String(args.cliente_empresa || '').trim();
     if (!empresa) {
       return { reply: 'Necesito al menos el nombre del cliente o empresa para crear el levantamiento.', mutated: false };
     }
 
-    const respProfile =
-      args.responsable_id || args.responsable_nombre
-        ? findProfileInSnapshot(snapshot.profiles, args.responsable_id, args.responsable_nombre)
-        : null;
+    let respProfile = null;
+    if (args.responsable_id || args.responsable_nombre) {
+      respProfile = findProfileInSnapshot(snapshot.profiles, args.responsable_id, args.responsable_nombre);
+      if (!respProfile) {
+        return {
+          reply: `No encontré a "${args.responsable_nombre || args.responsable_id}" en el equipo activo para encargarle el levantamiento.`,
+          mutated: false
+        };
+      }
+    }
+
+    const assignedId = respProfile?.id || user.id;
+    const assignedName = respProfile?.nombre || user.nombre || user.email;
 
     const { data: created, error } = await supabase
       .from('levantamientos')
@@ -1270,29 +1293,114 @@ async function executeTool(tool, user, snapshot) {
           cliente_telefono: args.cliente_telefono ? String(args.cliente_telefono).trim() : null,
           materiales_sugeridos: args.materiales_sugeridos ? String(args.materiales_sugeridos).trim() : null,
           notas: args.notas ? String(args.notas).trim() : null,
-          responsable_id: respProfile?.id || user.id,
-          responsable_nombre: respProfile?.nombre || user.nombre || user.email,
+          responsable_id: assignedId,
+          responsable_nombre: assignedName,
           creado_por: user.id,
           fotos: [],
           estado: 'pendiente'
         }
       ])
-      .select('id, cliente_empresa, tipo_trabajo, medidas')
+      .select('id, cliente_empresa, tipo_trabajo, medidas, responsable_id, responsable_nombre')
       .single();
 
     if (error) throw error;
     await writeAudit(user, 'Creó Hoja de Levantamiento (Dinamo)', {
       levantamiento_id: created.id,
-      cliente: created.cliente_empresa
+      cliente: created.cliente_empresa,
+      responsable: created.responsable_nombre
     });
 
+    const isDelegated = assignedId && assignedId !== user.id;
+    const delegatedMsg = isDelegated
+      ? ` y se lo encargué a **${assignedName}** (le llegará notificación y WhatsApp)`
+      : '';
+
     return {
-      reply: `Listo, guardé el levantamiento de **${created.cliente_empresa}**${created.medidas ? ` (medidas: ${created.medidas})` : ''}.`,
+      reply: `Listo, creé el levantamiento de **${created.cliente_empresa}**${delegatedMsg}${created.medidas ? ` · medidas: ${created.medidas}` : ''}.`,
+      mutated: true
+    };
+  }
+
+  if (name === 'editar_levantamiento') {
+    if (!isAdminUser) {
+      return { reply: 'Solo los administradores y el master pueden editar o reasignar levantamientos desde Dinamo.', mutated: false };
+    }
+    const match = findLevantamientoInSnapshot(
+      snapshot.levantamientos,
+      args.levantamiento_id,
+      args.cliente_empresa_actual || args.cliente_empresa
+    );
+    if (!match) return { reply: 'No encontré esa hoja de levantamiento.', mutated: false };
+
+    const updates = { updated_at: new Date().toISOString() };
+    if (args.cliente_empresa && args.cliente_empresa_actual) {
+      updates.cliente_empresa = String(args.cliente_empresa).trim();
+    }
+    if (args.tipo_trabajo !== undefined && args.tipo_trabajo !== null) {
+      updates.tipo_trabajo = String(args.tipo_trabajo).trim();
+    }
+    if (args.medidas !== undefined && args.medidas !== null) {
+      updates.medidas = String(args.medidas).trim();
+    }
+    if (args.ubicacion !== undefined && args.ubicacion !== null) {
+      updates.ubicacion = String(args.ubicacion).trim();
+    }
+    if (args.cliente_nombre !== undefined && args.cliente_nombre !== null) {
+      updates.cliente_nombre = String(args.cliente_nombre).trim();
+    }
+    if (args.cliente_telefono !== undefined && args.cliente_telefono !== null) {
+      updates.cliente_telefono = String(args.cliente_telefono).trim();
+    }
+    if (args.materiales_sugeridos !== undefined && args.materiales_sugeridos !== null) {
+      updates.materiales_sugeridos = String(args.materiales_sugeridos).trim();
+    }
+    if (args.notas !== undefined && args.notas !== null) {
+      updates.notas = String(args.notas).trim();
+    }
+
+    let newAssigneeName = null;
+    if (args.responsable_id || args.responsable_nombre) {
+      const respProfile = findProfileInSnapshot(snapshot.profiles, args.responsable_id, args.responsable_nombre);
+      if (!respProfile) {
+        return {
+          reply: `No encontré a "${args.responsable_nombre || args.responsable_id}" en el equipo activo para reasignar el levantamiento.`,
+          mutated: false
+        };
+      }
+      updates.responsable_id = respProfile.id;
+      updates.responsable_nombre = respProfile.nombre || respProfile.email;
+      newAssigneeName = updates.responsable_nombre;
+    }
+
+    if (Object.keys(updates).length <= 1) {
+      return { reply: 'No indicaste qué cambio hacer en el levantamiento.', mutated: false };
+    }
+
+    await writeAudit(user, 'Actualizó Hoja de Levantamiento (Dinamo)', {
+      levantamiento_id: match.id,
+      cliente: updates.cliente_empresa || match.empresa,
+      ...(newAssigneeName ? { responsable: newAssigneeName } : {})
+    });
+
+    const { data: updated, error } = await supabase
+      .from('levantamientos')
+      .update(updates)
+      .eq('id', match.id)
+      .select('id, cliente_empresa, responsable_nombre, medidas')
+      .single();
+
+    if (error || !updated) throw error || new Error('No se pudo actualizar el levantamiento.');
+
+    return {
+      reply: `Listo, actualicé el levantamiento de **${updated.cliente_empresa}**${newAssigneeName ? ` y quedó encargado a **${newAssigneeName}**` : ''}.`,
       mutated: true
     };
   }
 
   if (name === 'levantamiento_a_propuesta') {
+    if (!isAdminUser) {
+      return { reply: 'Solo los administradores y el master pueden pasar un levantamiento a diseño.', mutated: false };
+    }
     const match = findLevantamientoInSnapshot(snapshot.levantamientos, args.levantamiento_id, args.cliente_empresa);
     if (!match) return { reply: 'No encontré esa hoja de levantamiento.', mutated: false };
 
@@ -1357,6 +1465,9 @@ async function executeTool(tool, user, snapshot) {
   }
 
   if (name === 'levantamiento_a_proyecto') {
+    if (!isAdminUser) {
+      return { reply: 'Solo los administradores y el master pueden crear trabajos desde levantamientos.', mutated: false };
+    }
     const match = findLevantamientoInSnapshot(snapshot.levantamientos, args.levantamiento_id, args.cliente_empresa);
     if (!match) return { reply: 'No encontré esa hoja de levantamiento.', mutated: false };
 
@@ -1488,6 +1599,9 @@ async function executeTool(tool, user, snapshot) {
   }
 
   if (name === 'lead_a_levantamiento') {
+    if (!isAdminUser) {
+      return { reply: 'Solo los administradores y el master pueden crear levantamientos desde leads.', mutated: false };
+    }
     const target = findLeadInSnapshot(snapshot.leads, args.lead_id, args.query);
     if (!target) return { reply: 'No encontré ese lead.', mutated: false };
 
@@ -1496,6 +1610,20 @@ async function executeTool(tool, user, snapshot) {
     if (lead.levantamiento_id) {
       return { reply: `El lead **${lead.titulo}** ya tiene un levantamiento creado.`, mutated: false };
     }
+
+    let respProfile = null;
+    if (args.responsable_id || args.responsable_nombre) {
+      respProfile = findProfileInSnapshot(snapshot.profiles, args.responsable_id, args.responsable_nombre);
+      if (!respProfile) {
+        return {
+          reply: `No encontré a "${args.responsable_nombre || args.responsable_id}" en el equipo activo para encargarle el levantamiento.`,
+          mutated: false
+        };
+      }
+    }
+
+    const assignedId = respProfile?.id || user.id;
+    const assignedName = respProfile?.nombre || user.nombre || '';
 
     const { data: created, error } = await supabase
       .from('levantamientos')
@@ -1508,8 +1636,8 @@ async function executeTool(tool, user, snapshot) {
           notas: lead.notas || '',
           estado: 'pendiente',
           creado_por: user.id,
-          responsable_id: user.id,
-          responsable_nombre: user.nombre || '',
+          responsable_id: assignedId,
+          responsable_nombre: assignedName,
           fotos: []
         }
       ])
@@ -1522,10 +1650,23 @@ async function executeTool(tool, user, snapshot) {
       .update({ levantamiento_id: String(created.id), updated_at: new Date().toISOString() })
       .eq('id', lead.id);
 
-    return { reply: `Listo, creé el levantamiento para **${created.cliente_empresa}** desde el lead.`, mutated: true };
+    await writeAudit(user, 'Creó Levantamiento desde Lead (Dinamo)', {
+      lead_id: lead.id,
+      levantamiento_id: created.id,
+      responsable: assignedName
+    });
+
+    const isDelegated = assignedId && assignedId !== user.id;
+    return {
+      reply: `Listo, creé el levantamiento para **${created.cliente_empresa}** desde el lead${isDelegated ? ` y se lo encargué a **${assignedName}**` : ''}.`,
+      mutated: true
+    };
   }
 
   if (name === 'lead_a_proyecto') {
+    if (!isAdminUser) {
+      return { reply: 'Solo los administradores y el master pueden crear trabajos desde leads.', mutated: false };
+    }
     const target = findLeadInSnapshot(snapshot.leads, args.lead_id, args.query);
     if (!target) return { reply: 'No encontré ese lead.', mutated: false };
 

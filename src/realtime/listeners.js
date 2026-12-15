@@ -1324,6 +1324,17 @@ async function handlePropuestaMensajeInsert(payload) {
  * 7. HOJAS DE LEVANTAMIENTO (levantamientos): INSERT, UPDATE, DELETE
  * ========================================================================== */
 
+function buildLevantamientoDetailsText(rec = {}) {
+  const parts = [];
+  if (rec.tipo_trabajo) parts.push(`🛠️ *Trabajo:* ${rec.tipo_trabajo}`);
+  if (rec.ubicacion) parts.push(`📍 *Ubicación:* ${rec.ubicacion}`);
+  if (rec.cliente_nombre) parts.push(`👤 *Contacto:* ${rec.cliente_nombre}`);
+  if (rec.cliente_telefono) parts.push(`📞 *Teléfono:* ${rec.cliente_telefono}`);
+  if (rec.medidas) parts.push(`📏 *Medidas:* ${rec.medidas}`);
+  if (rec.notas) parts.push(`📝 *Notas:* ${String(rec.notas).trim().slice(0, 180)}`);
+  return parts.length ? `\n${parts.join('\n')}` : '';
+}
+
 async function handleLevantamientoChange(payload) {
   const { eventType, old: rawOld = {}, new: newRec = {} } = payload;
 
@@ -1333,12 +1344,19 @@ async function handleLevantamientoChange(payload) {
     const prev = Object.keys(rawOld).length > 1 ? rawOld : (levantamientoCache.get(id) || {});
     levantamientoCache.delete(id);
 
+    const actorId = await resolveActorId({
+      entityType: 'levantamiento',
+      entityId: id
+    });
+
     const targets = await resolveTargetProfiles({
       userIds: [prev.responsable_id, prev.creado_por].filter(Boolean),
-      roles: OPS_ROLES
+      roles: OPS_ROLES,
+      excludeUserIds: actorId ? [actorId] : []
     });
     await notifyProfiles({
       profiles: targets,
+      excludeUserId: actorId,
       pushTitle: '🗑️ Levantamiento Eliminado',
       pushBody: `Se eliminó la hoja de levantamiento de "${prev.cliente_empresa || 'Cliente'}".`,
       waText: null,
@@ -1353,16 +1371,28 @@ async function handleLevantamientoChange(payload) {
     cacheLevantamiento(newRec);
     if (!shouldProcess(`lev-ins-${newRec.id}`, 8000)) return;
 
-    const medidasTxt = newRec.medidas ? `\n📏 *Medidas:* ${newRec.medidas}` : '';
-    const trabTxt = newRec.tipo_trabajo ? `\n🛠️ *Trabajo:* ${newRec.tipo_trabajo}` : '';
+    const detailsTxt = buildLevantamientoDetailsText(newRec);
+    const hasMedidasOFotos =
+      Boolean(String(newRec.medidas || '').trim()) ||
+      (Array.isArray(newRec.fotos) && newRec.fotos.length > 0);
+    const assignFooter = hasMedidasOFotos
+      ? '_Consulta los detalles en la sección Levantamientos de la app._'
+      : '_Entra a Levantamientos en la app para llenar medidas, fotos y notas._';
 
     if (newRec.responsable_id && newRec.responsable_id !== newRec.creado_por) {
-      const respProfiles = await getProfilesByIds([newRec.responsable_id]);
+      const [respProfiles, creatorProfiles] = await Promise.all([
+        getProfilesByIds([newRec.responsable_id]),
+        newRec.creado_por ? getProfilesByIds([newRec.creado_por]) : Promise.resolve([])
+      ]);
+      const creatorName = creatorProfiles[0]?.nombre || '';
+      const assignedByTxt = creatorName ? `\n👑 *Encargado por:* ${creatorName}` : '';
+
       await notifyProfiles({
         profiles: respProfiles,
+        excludeUserId: newRec.creado_por || null,
         pushTitle: '📋 Nuevo Levantamiento Asignado',
-        pushBody: `Te asignaron el levantamiento de "${newRec.cliente_empresa}"${newRec.medidas ? ` (${newRec.medidas})` : ''}.`,
-        waText: `📋 *Nuevo Levantamiento Asignado*\n*Cliente:* ${newRec.cliente_empresa}${trabTxt}${medidasTxt}\n\n_Consulta los detalles en la sección Levantamientos._`,
+        pushBody: `Te encargaron el levantamiento de "${newRec.cliente_empresa}"${newRec.ubicacion ? ` · ${newRec.ubicacion}` : ''}.`,
+        waText: `📋 *Nuevo Levantamiento Asignado*\n*Cliente:* ${newRec.cliente_empresa}${detailsTxt}${assignedByTxt}\n\n${assignFooter}`,
         data: { type: 'levantamiento', id: newRec.id }
       });
     }
@@ -1373,8 +1403,9 @@ async function handleLevantamientoChange(payload) {
     });
     await notifyProfiles({
       profiles: opsTargets,
+      excludeUserId: newRec.creado_por || null,
       pushTitle: '📋 Nueva Hoja de Levantamiento',
-      pushBody: `${newRec.cliente_empresa}${newRec.tipo_trabajo ? ` · ${newRec.tipo_trabajo}` : ''}${newRec.medidas ? ` (${newRec.medidas})` : ''}.`,
+      pushBody: `${newRec.cliente_empresa}${newRec.tipo_trabajo ? ` · ${newRec.tipo_trabajo}` : ''}${newRec.responsable_nombre ? ` (${newRec.responsable_nombre})` : ''}.`,
       waText: null,
       data: { type: 'levantamiento', id: newRec.id }
     });
@@ -1390,14 +1421,23 @@ async function handleLevantamientoChange(payload) {
       entityId: newRec.id
     });
 
+    const detailsTxt = buildLevantamientoDetailsText(newRec);
+
     if (newRec.responsable_id && newRec.responsable_id !== oldRec.responsable_id && newRec.responsable_id !== actorId) {
       const respProfiles = await getProfilesByIds([newRec.responsable_id]);
+      const hasMedidasOFotos =
+        Boolean(String(newRec.medidas || '').trim()) ||
+        (Array.isArray(newRec.fotos) && newRec.fotos.length > 0);
+      const assignFooter = hasMedidasOFotos
+        ? '_Consulta los detalles en la sección Levantamientos de la app._'
+        : '_Entra a Levantamientos en la app para llenar medidas, fotos y notas._';
+
       await notifyProfiles({
         profiles: respProfiles,
         excludeUserId: actorId,
         pushTitle: '📋 Levantamiento Asignado',
-        pushBody: `Fuiste asignado al levantamiento de "${newRec.cliente_empresa}".`,
-        waText: `📋 *Levantamiento Asignado*\n*Cliente:* ${newRec.cliente_empresa}${newRec.medidas ? `\n📏 *Medidas:* ${newRec.medidas}` : ''}`,
+        pushBody: `Te encargaron el levantamiento de "${newRec.cliente_empresa}"${newRec.ubicacion ? ` · ${newRec.ubicacion}` : ''}.`,
+        waText: `📋 *Levantamiento Asignado*\n*Cliente:* ${newRec.cliente_empresa}${detailsTxt}\n\n${assignFooter}`,
         data: { type: 'levantamiento', id: newRec.id }
       });
     }
@@ -1412,20 +1452,45 @@ async function handleLevantamientoChange(payload) {
     const changedDetails =
       (oldRec.medidas || null) !== (newRec.medidas || null) ||
       (oldRec.ubicacion || null) !== (newRec.ubicacion || null) ||
+      (oldRec.materiales_sugeridos || null) !== (newRec.materiales_sugeridos || null) ||
       (oldRec.notas || null) !== (newRec.notas || null) ||
       (prevFotosCount !== null && prevFotosCount !== nextFotosCount);
 
     if (changedDetails && shouldProcess(`lev-upd-${newRec.id}`, 8000)) {
-      const targets = await resolveTargetProfiles({
-        userIds: [newRec.responsable_id, newRec.creado_por].filter(Boolean),
+      const actorProfiles = actorId ? await getProfilesByIds([actorId]) : [];
+      const actorName = actorProfiles[0]?.nombre || newRec.responsable_nombre || 'Equipo';
+      const fotosLine = nextFotosCount > 0 ? `\n📷 *Fotos:* ${nextFotosCount}` : '';
+      const filledSummary = [
+        newRec.medidas ? `Medidas: ${newRec.medidas}` : '',
+        nextFotosCount > 0 ? `${nextFotosCount} foto${nextFotosCount === 1 ? '' : 's'}` : ''
+      ]
+        .filter(Boolean)
+        .join(' · ');
+
+      // Al administrador que creó/encargó el levantamiento (si no fue él mismo quien editó): Push + WhatsApp
+      if (newRec.creado_por && newRec.creado_por !== actorId) {
+        const creatorProfiles = await getProfilesByIds([newRec.creado_por]);
+        await notifyProfiles({
+          profiles: creatorProfiles,
+          excludeUserId: actorId,
+          pushTitle: `📋 Levantamiento Actualizado: ${newRec.cliente_empresa}`,
+          pushBody: `${actorName} actualizó el levantamiento${filledSummary ? ` (${filledSummary})` : ''}.`,
+          waText: `📋 *Levantamiento Actualizado*\n*Cliente:* ${newRec.cliente_empresa}\n👤 *Llenado por:* ${actorName}${detailsTxt}${fotosLine}\n\n_Revísalo en la sección Levantamientos para pasarlo a Diseño o Trabajo._`,
+          data: { type: 'levantamiento', id: newRec.id }
+        });
+      }
+
+      // A otros operativos y al responsable (excluyendo al actor y al creador ya notificado): solo Push
+      const otherTargets = await resolveTargetProfiles({
+        userIds: [newRec.responsable_id].filter(Boolean),
         roles: ['gerente_operaciones', 'asistente_operaciones'],
-        excludeUserIds: actorId ? [actorId] : []
+        excludeUserIds: [actorId, newRec.creado_por].filter(Boolean)
       });
       await notifyProfiles({
-        profiles: targets,
+        profiles: otherTargets,
         excludeUserId: actorId,
         pushTitle: `📋 Levantamiento Actualizado: ${newRec.cliente_empresa}`,
-        pushBody: `Se actualizaron medidas, fotos o notas en la hoja de "${newRec.cliente_empresa}".`,
+        pushBody: `${actorName} actualizó medidas, fotos o notas en "${newRec.cliente_empresa}".`,
         waText: null,
         data: { type: 'levantamiento', id: newRec.id }
       });
