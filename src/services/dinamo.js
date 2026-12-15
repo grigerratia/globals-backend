@@ -105,16 +105,18 @@ function parseCaracasDeadline(value, fallbackDays = null) {
     const clean = value.trim();
     const norm = normalizeMatch(clean);
     if (norm === 'hoy') {
-      return new Date(`${getCaracasDateString(0)}T18:00:00-04:00`).toISOString();
+      return new Date(`${getCaracasDateString(0)}T17:00:00-04:00`).toISOString();
     }
     if (norm === 'manana') {
-      return new Date(`${getCaracasDateString(1)}T18:00:00-04:00`).toISOString();
+      return new Date(`${getCaracasDateString(1)}T17:00:00-04:00`).toISOString();
     }
     if (/^\d{4}-\d{2}-\d{2}$/.test(clean)) {
-      return new Date(`${clean}T18:00:00-04:00`).toISOString();
+      return new Date(`${clean}T17:00:00-04:00`).toISOString();
     }
-    if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$/.test(clean)) {
-      return new Date(`${clean}-04:00`).toISOString();
+    const localMatch = clean.match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}(?::\d{2})?)$/);
+    if (localMatch) {
+      const timePart = localMatch[2].length === 5 ? `${localMatch[2]}:00` : localMatch[2];
+      return new Date(`${localMatch[1]}T${timePart}-04:00`).toISOString();
     }
     const d = new Date(clean);
     if (!Number.isNaN(d.getTime())) return d.toISOString();
@@ -122,10 +124,26 @@ function parseCaracasDeadline(value, fallbackDays = null) {
   if (fallbackDays !== null && fallbackDays !== undefined) {
     const days = parseInt(fallbackDays, 10);
     if (!Number.isNaN(days) && days >= 0) {
-      return new Date(`${getCaracasDateString(days)}T18:00:00-04:00`).toISOString();
+      return new Date(`${getCaracasDateString(days)}T17:00:00-04:00`).toISOString();
     }
   }
   return null;
+}
+
+function formatShortCaracasDateTime(iso) {
+  if (!iso) return '';
+  try {
+    return new Date(iso).toLocaleString('es-VE', {
+      day: '2-digit',
+      month: 'short',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true,
+      timeZone: 'America/Caracas'
+    });
+  } catch {
+    return '';
+  }
 }
 
 function parseDateOnly(value) {
@@ -619,9 +637,10 @@ HERRAMIENTAS:
 7. "agregar_compra_general": { "nombre": "string" }
 8. "marcar_compra_general_comprada": { "compra_id": "uuid"|null, "nombre": string|null }
 9. "actualizar_hito": { "proyecto_id": "uuid"|null, "titulo": string|null, "campo": "presupuesto_aprobado"|"diseno_aprobado_cliente"|"diseno_terminado"|"materiales_comprados"|"fabricado_listo"|"instalado"|"pagado_completo"|"fecha_instalacion"|"fecha_entrega", "valor": boolean|string }
-10. "crear_propuesta": { "cliente_empresa": "string", "titulo": "string", "descripcion": "string", "medidas": string|null, "disenador_id": "uuid"|null, "disenador_nombre": string|null, "prioridad": "normal"|"alta"|"urgente", "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|null, "dias_limite": number|null }
-  - Si es urgente y no dan fecha, envía prioridad: "urgente", fecha_limite: null, dias_limite: null.
-11. "editar_propuesta": { "propuesta_id": "uuid"|null, "titulo_actual": string|null, "titulo": string|null, "cliente_empresa": string|null, "descripcion": string|null, "prioridad": "baja"|"normal"|"alta"|"urgente"|null, "disenador_id": "uuid"|null, "disenador_nombre": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|"null"|null }
+10. "crear_propuesta": { "cliente_empresa": "string", "titulo": "string", "descripcion": "string", "cliente_contacto": string|null, "cliente_telefono": string|null, "ubicacion": string|null, "medidas": string|null, "materiales_sugeridos": string|null, "disenador_id": "uuid"|null, "disenador_nombre": string|null, "prioridad": "normal"|"alta"|"urgente", "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|null, "dias_limite": number|null }
+  - Para asignar diseñador usa su id de Diseñadores en disenador_id y/o su nombre en disenador_nombre (si piden "el más libre", elige el de menor carga_total).
+  - Para la fecha usa el CALENDARIO EXACTO (YYYY-MM-DD o YYYY-MM-DDTHH:mm si indican hora). Si dicen "urgente" sin fecha, envía prioridad: "urgente", fecha_limite: null, dias_limite: null. Si no mencionan ni fecha ni urgencia, envía fecha_limite: null y dias_limite: 2.
+11. "editar_propuesta": { "propuesta_id": "uuid"|null, "titulo_actual": string|null, "titulo": string|null, "cliente_empresa": string|null, "cliente_contacto": string|null, "cliente_telefono": string|null, "ubicacion": string|null, "descripcion": string|null, "prioridad": "baja"|"normal"|"alta"|"urgente"|null, "disenador_id": "uuid"|null, "disenador_nombre": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|"null"|null }
 12. "crear_levantamiento": { "cliente_empresa": "string", "tipo_trabajo": string|null, "medidas": string|null, "ubicacion": string|null, "cliente_nombre": string|null, "cliente_telefono": string|null, "materiales_sugeridos": string|null, "notas": string|null, "responsable_id": "uuid"|null, "responsable_nombre": string|null }
 13. "levantamiento_a_propuesta": { "levantamiento_id": "uuid"|null, "cliente_empresa": string|null, "disenador_id": "uuid"|null, "disenador_nombre": string|null }
 14. "levantamiento_a_proyecto": { "levantamiento_id": "uuid"|null, "cliente_empresa": string|null, "columna_destino": string|null }
@@ -1101,15 +1120,30 @@ async function executeTool(tool, user, snapshot) {
       ? args.prioridad
       : 'normal';
 
+    const hasExplicitDate = args.fecha_limite && args.fecha_limite !== 'null';
     const deadlineIso =
-      prioridad === 'urgente' && !args.fecha_limite
+      prioridad === 'urgente' && !hasExplicitDate
         ? null
         : parseCaracasDeadline(args.fecha_limite, args.dias_limite ?? 2);
 
-    const disenador =
-      args.disenador_id || args.disenador_nombre
-        ? findProfileInSnapshot(snapshot.disenadores, args.disenador_id, args.disenador_nombre)
-        : null;
+    let disenador = null;
+    if (args.disenador_id || args.disenador_nombre) {
+      disenador =
+        findProfileInSnapshot(snapshot.disenadores, args.disenador_id, args.disenador_nombre) ||
+        findProfileInSnapshot(snapshot.profiles, args.disenador_id, args.disenador_nombre);
+      if (!disenador) {
+        return {
+          reply: `No encontré al diseñador "${args.disenador_nombre || args.disenador_id}" en el equipo activo.`,
+          mutated: false
+        };
+      }
+    }
+
+    const hoja = {};
+    if (args.medidas && String(args.medidas).trim()) hoja.medidas = String(args.medidas).trim();
+    if (args.materiales_sugeridos && String(args.materiales_sugeridos).trim()) {
+      hoja.materiales_sugeridos = String(args.materiales_sugeridos).trim();
+    }
 
     const { data: created, error } = await supabase
       .from('propuestas_diseno')
@@ -1117,6 +1151,9 @@ async function executeTool(tool, user, snapshot) {
         {
           titulo: String(args.titulo).trim(),
           cliente_empresa: String(args.cliente_empresa).trim(),
+          cliente_contacto: args.cliente_contacto ? String(args.cliente_contacto).trim() : null,
+          cliente_telefono: args.cliente_telefono ? String(args.cliente_telefono).trim() : null,
+          ubicacion: args.ubicacion ? String(args.ubicacion).trim() : null,
           descripcion: String(args.descripcion || '').trim(),
           prioridad,
           disenador_id: disenador?.id || null,
@@ -1124,10 +1161,10 @@ async function executeTool(tool, user, snapshot) {
           estado: disenador ? 'en_diseno' : 'por_asignar',
           fecha_limite: deadlineIso,
           archivos_referencia: [],
-          ...(args.medidas ? { hoja_levantamiento: { medidas: String(args.medidas).trim() } } : {})
+          ...(Object.keys(hoja).length > 0 ? { hoja_levantamiento: hoja } : {})
         }
       ])
-      .select('id, titulo, cliente_empresa')
+      .select('id, titulo, cliente_empresa, fecha_limite')
       .single();
 
     if (error) throw error;
@@ -1137,8 +1174,15 @@ async function executeTool(tool, user, snapshot) {
       empresa: created.cliente_empresa
     });
 
+    const limiteTxt =
+      prioridad === 'urgente'
+        ? ' con carácter urgente'
+        : created.fecha_limite
+          ? ` para el ${formatShortCaracasDateTime(created.fecha_limite)}`
+          : '';
+
     return {
-      reply: `**${created.titulo}** (${created.cliente_empresa})${disenador ? ` asignado a ${disenador.nombre}` : ''}${prioridad === 'urgente' ? ' con carácter urgente' : ''}`,
+      reply: `**${created.titulo}** (${created.cliente_empresa})${disenador ? ` asignado a ${disenador.nombre}` : ''}${limiteTxt}`,
       mutated: true,
       createdPropuesta: true
     };
@@ -1151,6 +1195,15 @@ async function executeTool(tool, user, snapshot) {
     const updates = {};
     if (args.titulo) updates.titulo = String(args.titulo).trim();
     if (args.cliente_empresa) updates.cliente_empresa = String(args.cliente_empresa).trim();
+    if (args.cliente_contacto !== undefined && args.cliente_contacto !== null) {
+      updates.cliente_contacto = String(args.cliente_contacto).trim() || null;
+    }
+    if (args.cliente_telefono !== undefined && args.cliente_telefono !== null) {
+      updates.cliente_telefono = String(args.cliente_telefono).trim() || null;
+    }
+    if (args.ubicacion !== undefined && args.ubicacion !== null) {
+      updates.ubicacion = String(args.ubicacion).trim() || null;
+    }
     if (args.descripcion !== undefined && args.descripcion !== null) {
       updates.descripcion = String(args.descripcion).trim();
     }
@@ -1161,7 +1214,9 @@ async function executeTool(tool, user, snapshot) {
       }
     }
     if (args.disenador_id !== undefined || args.disenador_nombre) {
-      const dis = findProfileInSnapshot(snapshot.disenadores, args.disenador_id, args.disenador_nombre);
+      const dis =
+        findProfileInSnapshot(snapshot.disenadores, args.disenador_id, args.disenador_nombre) ||
+        findProfileInSnapshot(snapshot.profiles, args.disenador_id, args.disenador_nombre);
       updates.disenador_id = dis ? dis.id : null;
       if (dis) updates.estado = 'en_diseno';
     }

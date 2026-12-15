@@ -283,20 +283,35 @@ async function handleProjectInsert(payload) {
   const groups = getProjectGroups(newRecord);
   const alreadyNotified = new Set();
 
-  // A) Encargados asignados desde la creación
+  // A) Encargados asignados desde la creación (WhatsApp solo a ejecutores directos; líderes/ops solo Push)
   const assignedProfiles = await resolveTargetProfiles(groups.all);
   if (assignedProfiles.length > 0) {
     assignedProfiles.forEach((p) => alreadyNotified.add(p.id));
-    await notifyProfiles({
-      profiles: assignedProfiles,
-      pushTitle: '📌 Nuevo Proyecto Asignado',
-      pushBody: `Te asignaron "${newRecord.titulo}"${cliente ? ` (${cliente})` : ''} en ${newRecord.estado || 'Tablero'}.`,
-      waText: `📌 *Nuevo Proyecto Asignado*\n*Proyecto:* ${newRecord.titulo}${cliente ? `\n*Cliente:* ${cliente}` : ''}\n*Fase:* ${newRecord.estado || 'Inicial'}\n\n_Revisa los detalles en el Tablero._`,
-      data: { type: 'proyecto', id: newRecord.id }
-    });
+    const opsSet = new Set([...OPS_ROLES, 'master']);
+    const directExecutors = assignedProfiles.filter((p) => !opsSet.has(p.rol));
+    const opsAssigned = assignedProfiles.filter((p) => opsSet.has(p.rol));
+
+    if (directExecutors.length > 0) {
+      await notifyProfiles({
+        profiles: directExecutors,
+        pushTitle: '📌 Nuevo Trabajo Asignado',
+        pushBody: `Te asignaron "${newRecord.titulo}"${cliente ? ` (${cliente})` : ''} en ${newRecord.estado || 'Trabajos'}.`,
+        waText: `📌 *Nuevo Trabajo Asignado*\n*Trabajo:* ${newRecord.titulo}${cliente ? `\n*Cliente:* ${cliente}` : ''}\n*Fase:* ${newRecord.estado || 'Inicial'}\n\n_Revisa los detalles en la app._`,
+        data: { type: 'proyecto', id: newRecord.id }
+      });
+    }
+    if (opsAssigned.length > 0) {
+      await notifyProfiles({
+        profiles: opsAssigned,
+        pushTitle: '🆕 Nuevo Trabajo Creado',
+        pushBody: `"${newRecord.titulo}"${cliente ? ` (${cliente})` : ''} · Fase: ${newRecord.estado || 'Inicial'}.`,
+        waText: null,
+        data: { type: 'proyecto', id: newRecord.id }
+      });
+    }
   }
 
-  // B) Aviso de creación a Dirección y Operaciones (sin duplicar a los ya asignados)
+  // B) Aviso informativo a Dirección y Operaciones no asignados (SOLO Push, sin agobiar por WhatsApp)
   const opsProfiles = await resolveTargetProfiles({
     roles: OPS_ROLES,
     excludeUserIds: [...alreadyNotified]
@@ -304,9 +319,9 @@ async function handleProjectInsert(payload) {
   if (opsProfiles.length > 0) {
     await notifyProfiles({
       profiles: opsProfiles,
-      pushTitle: '🆕 Nuevo Proyecto Creado',
+      pushTitle: '🆕 Nuevo Trabajo Creado',
       pushBody: `"${newRecord.titulo}"${cliente ? ` (${cliente})` : ''} · Fase: ${newRecord.estado || 'Inicial'}.`,
-      waText: `🆕 *Nuevo Proyecto Creado*\n*Proyecto:* ${newRecord.titulo}${cliente ? `\n*Cliente:* ${cliente}` : ''}\n*Fase:* ${newRecord.estado || 'Inicial'}`,
+      waText: null,
       data: { type: 'proyecto', id: newRecord.id }
     });
   }
@@ -452,17 +467,29 @@ async function handleProjectUpdate(payload) {
   const silenced = isSilencedState(newRecord.estado);
 
   if (!oldRecord.presupuesto_aprobado && newRecord.presupuesto_aprobado === true && shouldProcess(`pres-${newRecord.id}`, 8000)) {
-    const targets = await resolveTargetProfiles({
-      ...newGroups.all,
-      roles: ADMIN_BUYER_ROLES
-    });
+    const adminBuyers = await resolveTargetProfiles({ roles: ADMIN_BUYER_ROLES });
+    const adminIds = adminBuyers.map((p) => p.id);
     await notifyProfiles({
-      profiles: targets,
+      profiles: adminBuyers,
       pushTitle: '💰 Presupuesto Aprobado',
       pushBody: `"${newRecord.titulo}"${cliente ? ` (${cliente})` : ''} tiene presupuesto aprobado.`,
-      waText: `💰 *Presupuesto Aprobado*\n*Proyecto:* ${newRecord.titulo}${cliente ? `\n*Cliente:* ${cliente}` : ''}\n*Fase:* ${newRecord.estado}`,
+      waText: `💰 *Presupuesto Aprobado*\n*Trabajo:* ${newRecord.titulo}${cliente ? `\n*Cliente:* ${cliente}` : ''}\n*Fase:* ${newRecord.estado}`,
       data: { type: 'proyecto', id: newRecord.id }
     });
+
+    const otherAssigned = await resolveTargetProfiles({
+      ...newGroups.all,
+      excludeUserIds: adminIds
+    });
+    if (otherAssigned.length > 0) {
+      await notifyProfiles({
+        profiles: otherAssigned,
+        pushTitle: '💰 Presupuesto Aprobado',
+        pushBody: `"${newRecord.titulo}"${cliente ? ` (${cliente})` : ''} tiene presupuesto aprobado.`,
+        waText: null,
+        data: { type: 'proyecto', id: newRecord.id }
+      });
+    }
   }
 
   if (oldRecord.diseno_aprobado_cliente !== newRecord.diseno_aprobado_cliente && typeof newRecord.diseno_aprobado_cliente === 'boolean') {
@@ -477,7 +504,7 @@ async function handleProjectUpdate(payload) {
         profiles: targets,
         pushTitle: '✅ Diseño Aprobado por Cliente',
         pushBody: `El diseño de "${newRecord.titulo}" fue aprobado por el cliente.`,
-        waText: `✅ *Diseño Aprobado por Cliente*\n*Proyecto:* ${newRecord.titulo}${cliente ? `\n*Cliente:* ${cliente}` : ''}`,
+        waText: null,
         data: { type: 'proyecto', id: newRecord.id }
       });
     } else if (oldRecord.diseno_aprobado_cliente === true) {
@@ -485,7 +512,7 @@ async function handleProjectUpdate(payload) {
         profiles: targets,
         pushTitle: '🔁 Cambios en Diseño de Proyecto',
         pushBody: `Se revirtió la aprobación de diseño en "${newRecord.titulo}".`,
-        waText: `🔁 *Cambios Requeridos en Diseño*\nSe revirtió la aprobación de diseño en *${newRecord.titulo}*.`,
+        waText: null,
         data: { type: 'proyecto', id: newRecord.id }
       });
     }
@@ -500,7 +527,7 @@ async function handleProjectUpdate(payload) {
       profiles: targets,
       pushTitle: '🎨 Diseño Terminado',
       pushBody: `El diseño de "${newRecord.titulo}" está listo para logística y producción.`,
-      waText: `🎨 *Diseño Terminado*\n*Proyecto:* ${newRecord.titulo}${cliente ? `\n*Cliente:* ${cliente}` : ''}\nListo para pasar a Logística y Materiales.`,
+      waText: null,
       data: { type: 'proyecto', id: newRecord.id }
     });
   }
@@ -514,7 +541,7 @@ async function handleProjectUpdate(payload) {
       profiles: targets,
       pushTitle: '📦 Materiales Listos en Almacén',
       pushBody: `Todos los materiales de "${newRecord.titulo}" están comprados.`,
-      waText: `📦 *Materiales Comprados / En Almacén*\n*Proyecto:* ${newRecord.titulo}\nListo para fabricación.`,
+      waText: null,
       data: { type: 'proyecto', id: newRecord.id }
     });
   }
@@ -528,7 +555,7 @@ async function handleProjectUpdate(payload) {
       profiles: targets,
       pushTitle: '🏭 Fabricación Terminada',
       pushBody: `"${newRecord.titulo}" está fabricado y listo para instalación.`,
-      waText: `🏭 *Fabricación Lista*\n*Proyecto:* ${newRecord.titulo}${cliente ? `\n*Cliente:* ${cliente}` : ''}\nListo para programar instalación.`,
+      waText: null,
       data: { type: 'proyecto', id: newRecord.id }
     });
   }
@@ -542,7 +569,7 @@ async function handleProjectUpdate(payload) {
       profiles: targets,
       pushTitle: '🛠️ Proyecto Instalado',
       pushBody: `"${newRecord.titulo}" fue marcado como instalado correctamente.`,
-      waText: `🛠️ *Proyecto Instalado*\n*Proyecto:* ${newRecord.titulo}${cliente ? `\n*Cliente:* ${cliente}` : ''}`,
+      waText: null,
       data: { type: 'proyecto', id: newRecord.id }
     });
   }
@@ -556,7 +583,7 @@ async function handleProjectUpdate(payload) {
       profiles: targets,
       pushTitle: '💵 Pago Completado',
       pushBody: `"${newRecord.titulo}" fue marcado con pago cancelado por completo.`,
-      waText: `💵 *Pago Completado*\n*Proyecto:* ${newRecord.titulo}${cliente ? `\n*Cliente:* ${cliente}` : ''}`,
+      waText: null,
       data: { type: 'proyecto', id: newRecord.id }
     });
   }
@@ -628,7 +655,7 @@ async function handleProjectUpdate(payload) {
         profiles: targets,
         pushTitle: `Actualización: ${newRecord.titulo}`,
         pushBody: msg.replace(/\*/g, ''),
-        waText: `⚠️ *Actualización de Proyecto*\n\n${msg}`,
+        waText: null,
         data: { type: 'proyecto', id: newRecord.id }
       });
     }
@@ -654,7 +681,7 @@ async function handleProjectDelete(payload) {
     profiles: targets,
     pushTitle: '🗑️ Proyecto Eliminado',
     pushBody: `El proyecto "${titulo}" fue eliminado del sistema.`,
-    waText: `🗑️ *Proyecto Eliminado*\nEl proyecto *"${titulo}"* fue eliminado definitivamente.`,
+    waText: null,
     data: { type: 'proyecto_eliminado', id }
   });
 }
@@ -692,7 +719,7 @@ async function handleCommentInsert(payload) {
     profiles: targets.filter((p) => p.nombre !== autorMostrar),
     pushTitle: `💬 Comentario en ${proyecto.titulo}`,
     pushBody: `${autorMostrar}: "${cleanText.slice(0, 80)}"`,
-    waText: `💬 *Nuevo comentario en "${proyecto.titulo}"*\n👤 *Por:* ${autorMostrar}\n\n"${cleanText.slice(0, 260)}"`,
+    waText: null,
     data: { type: 'proyecto', id: comment.proyecto_id }
   });
 }
@@ -727,14 +754,13 @@ async function handlePropuestaChange(payload) {
     propuestaCache.delete(id);
 
     const targets = await resolveTargetProfiles({
-      userIds: [prev.disenador_id, prev.creado_por].filter(Boolean),
-      roles: LEADERSHIP_ROLES
+      userIds: [prev.disenador_id, prev.creado_por].filter(Boolean)
     });
     await notifyProfiles({
       profiles: targets,
-      pushTitle: '🗑️ Propuesta Eliminada',
-      pushBody: `La propuesta "${prev.titulo || 'de diseño'}"${prev.cliente_empresa ? ` (${prev.cliente_empresa})` : ''} fue eliminada.`,
-      waText: `🗑️ *Propuesta Eliminada*\nLa propuesta *"${prev.titulo || 'de diseño'}"*${prev.cliente_empresa ? ` para *${prev.cliente_empresa}*` : ''} fue eliminada.`,
+      pushTitle: '🗑️ Diseño Eliminado',
+      pushBody: `El diseño "${prev.titulo || 'de propuesta'}"${prev.cliente_empresa ? ` (${prev.cliente_empresa})` : ''} fue eliminado.`,
+      waText: null,
       data: { type: 'propuesta_eliminada', id }
     });
     return;
@@ -749,6 +775,12 @@ async function handlePropuestaChange(payload) {
     const isUrgent = newRec.prioridad === 'urgente';
     const limiteTxt = !isUrgent && newRec.fecha_limite ? `\n⏰ *Fecha límite:* ${formatDateTimeVE(newRec.fecha_limite)}` : '';
     const urgentWaTxt = isUrgent ? `\n🚨 *Este diseño debe hacerse con carácter de urgencia.*` : '';
+    const descClean = String(newRec.descripcion || '').trim();
+    const descWaTxt = descClean ? `\n📝 *Indicaciones:* ${descClean.slice(0, 180)}` : '';
+    const hasFotos = Array.isArray(newRec.archivos_referencia) && newRec.archivos_referencia.length > 0;
+    const footerHint = hasFotos
+      ? '_Entra a la app (Diseños) para ver las fotos y detalles._'
+      : '_Entra a la app (Diseños) para ver las indicaciones y detalles._';
 
     if (newRec.disenador_id) {
       const designerProfiles = await getProfilesByIds([newRec.disenador_id]);
@@ -759,11 +791,12 @@ async function handlePropuestaChange(payload) {
           ? `Te asignaron "${newRec.titulo}" (${newRec.cliente_empresa}). Este diseño debe hacerse con carácter de urgencia.`
           : `Te asignaron "${newRec.titulo}" para ${newRec.cliente_empresa}.${newRec.fecha_limite ? ` Límite: ${formatDateTimeVE(newRec.fecha_limite)}.` : ''}`,
         waText: isUrgent
-          ? `🚨 *ENCARGO DE DISEÑO URGENTE*\n*Propuesta:* ${newRec.titulo}\n*Cliente:* ${newRec.cliente_empresa}${urgentWaTxt}\n\n_Entra a la app (Diseños) para escuchar el audio, ver fotos y detalles._`
-          : `🎨 *Nuevo Encargo de Diseño*\n*Propuesta:* ${newRec.titulo}\n*Cliente:* ${newRec.cliente_empresa}${limiteTxt}\n\n_Entra a la app (Diseños) para escuchar el audio, ver fotos y detalles._`,
+          ? `🚨 *ENCARGO DE DISEÑO URGENTE*\n*Propuesta:* ${newRec.titulo}\n*Cliente:* ${newRec.cliente_empresa}${urgentWaTxt}${descWaTxt}\n\n${footerHint}`
+          : `🎨 *Nuevo Encargo de Diseño*\n*Propuesta:* ${newRec.titulo}\n*Cliente:* ${newRec.cliente_empresa}${limiteTxt}${descWaTxt}\n\n${footerHint}`,
         data: { type: 'propuesta', id: newRec.id }
       });
 
+      // Otros líderes solo reciben Push informativo (cero WhatsApp por encargos creados por otro admin)
       const leadTargets = await resolveTargetProfiles({
         roles: LEADERSHIP_ROLES,
         excludeUserIds: [newRec.creado_por, newRec.disenador_id].filter(Boolean)
@@ -774,11 +807,11 @@ async function handlePropuestaChange(payload) {
         pushBody: isUrgent
           ? `"${newRec.titulo}" (${newRec.cliente_empresa}) fue asignada a diseño con carácter de urgencia.`
           : `"${newRec.titulo}" (${newRec.cliente_empresa}) fue asignada a diseño.`,
-        waText: `${isUrgent ? '🚨 *Nueva Propuesta URGENTE*' : '🎨 *Nueva Propuesta Creada*'}\n*Propuesta:* ${newRec.titulo}\n*Cliente:* ${newRec.cliente_empresa}${urgentWaTxt}${limiteTxt}`,
+        waText: null,
         data: { type: 'propuesta', id: newRec.id }
       });
     } else {
-      // Sin diseñador asignado -> alertar a Dirección/Operaciones para asignar
+      // Sin diseñador asignado -> solo Push a Operaciones/Dirección para asignar
       const unassignedTargets = await resolveTargetProfiles({
         roles: OPS_ROLES,
         excludeUserIds: newRec.creado_por ? [newRec.creado_por] : []
@@ -789,7 +822,7 @@ async function handlePropuestaChange(payload) {
         pushBody: isUrgent
           ? `"${newRec.titulo}" (${newRec.cliente_empresa}) requiere asignación con carácter de urgencia.`
           : `"${newRec.titulo}" (${newRec.cliente_empresa}) espera asignación de diseñador.`,
-        waText: `${isUrgent ? '🚨 *Propuesta URGENTE Sin Asignar*' : '🎨 *Nueva Propuesta Sin Asignar*'}\n*Propuesta:* ${newRec.titulo}\n*Cliente:* ${newRec.cliente_empresa}${urgentWaTxt}${limiteTxt}\n\n_Entra a Diseños para asignar un diseñador._`,
+        waText: null,
         data: { type: 'propuesta', id: newRec.id }
       });
     }
@@ -819,14 +852,14 @@ async function handlePropuestaChange(payload) {
           data: { type: 'propuesta', id: newRec.id }
         });
 
-        // Avisar al solicitante que ya tiene diseñador asignado
+        // Avisar al solicitante (solo Push)
         if (newRec.creado_por && newRec.creado_por !== newRec.disenador_id) {
           const creatorProfiles = await getProfilesByIds([newRec.creado_por]);
           await notifyProfiles({
             profiles: creatorProfiles,
             pushTitle: '🎨 Diseñador Asignado',
             pushBody: `${designerName} fue asignado a tu propuesta "${newRec.titulo}".`,
-            waText: `🎨 *Diseñador Asignado*\n*${designerName}* tomó tu propuesta *"${newRec.titulo}"* (${newRec.cliente_empresa}).`,
+            waText: null,
             data: { type: 'propuesta', id: newRec.id }
           });
         }
@@ -838,7 +871,7 @@ async function handlePropuestaChange(payload) {
           profiles: oldDesigner,
           pushTitle: '🎨 Propuesta Reasignada',
           pushBody: `La propuesta "${newRec.titulo}" fue reasignada a otro diseñador.`,
-          waText: `🎨 *Propuesta Reasignada*\nLa propuesta *"${newRec.titulo}"* (${newRec.cliente_empresa}) fue reasignada.`,
+          waText: null,
           data: { type: 'propuesta', id: newRec.id }
         });
       }
@@ -847,40 +880,49 @@ async function handlePropuestaChange(payload) {
     // 2) Cambio de estado (evitando duplicado si ya lo cubrió propuesta_versiones)
     if (newRec.estado && newRec.estado !== oldRec.estado && shouldProcess(`prop-estado-${newRec.id}-${newRec.estado}`, 10000)) {
       if (newRec.estado === 'en_revision') {
-        const targets = await resolveTargetProfiles({
-          userIds: newRec.creado_por ? [newRec.creado_por] : [],
+        if (newRec.creado_por && newRec.creado_por !== newRec.disenador_id) {
+          const creator = await getProfilesByIds([newRec.creado_por]);
+          await notifyProfiles({
+            profiles: creator,
+            pushTitle: '👀 Diseño Listo para Revisión',
+            pushBody: `"${newRec.titulo}" (${newRec.cliente_empresa}) espera tu revisión.`,
+            waText: `👀 *Diseño Listo para Revisión*\nLa propuesta *"${newRec.titulo}"* para *${newRec.cliente_empresa}* fue enviada a revisión.\n\n_Entra a la app para aprobar o solicitar cambios._`,
+            data: { type: 'propuesta', id: newRec.id }
+          });
+        }
+        const otherLeaders = await resolveTargetProfiles({
           roles: LEADERSHIP_ROLES,
-          excludeUserIds: newRec.disenador_id ? [newRec.disenador_id] : []
+          excludeUserIds: [newRec.creado_por, newRec.disenador_id].filter(Boolean)
         });
         await notifyProfiles({
-          profiles: targets,
+          profiles: otherLeaders,
           pushTitle: '👀 Diseño Listo para Revisión',
           pushBody: `"${newRec.titulo}" (${newRec.cliente_empresa}) espera revisión.`,
-          waText: `👀 *Diseño Listo para Revisión*\nLa propuesta *"${newRec.titulo}"* para *${newRec.cliente_empresa}* fue enviada a revisión.\n\n_Entra a la app para aprobar o solicitar cambios._`,
+          waText: null,
           data: { type: 'propuesta', id: newRec.id }
         });
       } else if (newRec.estado === 'cambios_solicitados') {
-        const targets = await resolveTargetProfiles({
-          userIds: [newRec.disenador_id, newRec.creado_por].filter(Boolean)
-        });
-        await notifyProfiles({
-          profiles: targets,
-          pushTitle: '🔁 Cambios Solicitados en Diseño',
-          pushBody: `Revisa las observaciones en "${newRec.titulo}".`,
-          waText: `🔁 *Cambios Solicitados*\nSe solicitaron ajustes en *"${newRec.titulo}"* (${newRec.cliente_empresa}).\n\n_Revisa los comentarios y audios en la app._`,
-          data: { type: 'propuesta', id: newRec.id }
-        });
+        if (newRec.disenador_id) {
+          const designer = await getProfilesByIds([newRec.disenador_id]);
+          await notifyProfiles({
+            profiles: designer,
+            pushTitle: '🔁 Cambios Solicitados en Diseño',
+            pushBody: `Revisa las observaciones en "${newRec.titulo}".`,
+            waText: `🔁 *Cambios Solicitados*\nSe solicitaron ajustes en *"${newRec.titulo}"* (${newRec.cliente_empresa}).\n\n_Revisa las indicaciones en Diseños._`,
+            data: { type: 'propuesta', id: newRec.id }
+          });
+        }
       } else if (newRec.estado === 'aprobado_interno') {
-        const targets = await resolveTargetProfiles({
-          userIds: [newRec.disenador_id, newRec.creado_por].filter(Boolean)
-        });
-        await notifyProfiles({
-          profiles: targets,
-          pushTitle: '✅ Propuesta Aprobada',
-          pushBody: `El diseño "${newRec.titulo}" fue aprobado.`,
-          waText: `✅ *Propuesta Aprobada*\nEl diseño *"${newRec.titulo}"* para *${newRec.cliente_empresa}* fue aprobado.`,
-          data: { type: 'propuesta', id: newRec.id }
-        });
+        if (newRec.disenador_id) {
+          const designer = await getProfilesByIds([newRec.disenador_id]);
+          await notifyProfiles({
+            profiles: designer,
+            pushTitle: '✅ Propuesta Aprobada',
+            pushBody: `Tu diseño "${newRec.titulo}" fue aprobado.`,
+            waText: `✅ *Propuesta Aprobada*\nTu diseño *"${newRec.titulo}"* para *${newRec.cliente_empresa}* fue aprobado.`,
+            data: { type: 'propuesta', id: newRec.id }
+          });
+        }
       } else if (newRec.estado === 'convertido_proyecto') {
         const targets = await resolveTargetProfiles({
           userIds: [newRec.disenador_id, newRec.creado_por].filter(Boolean),
@@ -888,29 +930,30 @@ async function handlePropuestaChange(payload) {
         });
         await notifyProfiles({
           profiles: targets,
-          pushTitle: '🚀 Propuesta Pasó a Producción',
-          pushBody: `"${newRec.titulo}" (${newRec.cliente_empresa}) se convirtió en proyecto en el Tablero.`,
-          waText: `🚀 *Propuesta Convertida a Proyecto*\n*"${newRec.titulo}"* (${newRec.cliente_empresa}) ya está activa en el Tablero de Producción.`,
+          pushTitle: '🚀 Diseño Pasó a Trabajo',
+          pushBody: `"${newRec.titulo}" (${newRec.cliente_empresa}) se convirtió en trabajo de producción.`,
+          waText: null,
           data: { type: 'propuesta', id: newRec.id }
         });
-      } else if (newRec.estado === 'rechazado' || newRec.estado === 'cancelado') {
+      } else if (newRec.estado === 'rechazado_cliente' || newRec.estado === 'rechazado' || newRec.estado === 'cancelado') {
         const targets = await resolveTargetProfiles({
           userIds: [newRec.disenador_id, newRec.creado_por].filter(Boolean)
         });
         await notifyProfiles({
           profiles: targets,
-          pushTitle: '🛑 Propuesta Cerrada / No Aprobada',
-          pushBody: `"${newRec.titulo}" (${newRec.cliente_empresa}) cambió a ${newRec.estado}.`,
-          waText: `🛑 *Propuesta ${newRec.estado}*\nLa propuesta *"${newRec.titulo}"* (${newRec.cliente_empresa}) fue marcada como *${newRec.estado}*.`,
+          pushTitle: '🛑 Propuesta No Aprobada',
+          pushBody: `"${newRec.titulo}" (${newRec.cliente_empresa}) fue marcada como no aprobada.`,
+          waText: null,
           data: { type: 'propuesta', id: newRec.id }
         });
       }
     }
 
-    // 3) Edición de detalles clave (título, descripción, prioridad, fecha límite)
+    // 3) Edición de detalles clave: WA solo al diseñador si se marca urgente o cambia fecha límite; resto solo Push
     const edits = [];
     const becameUrgent = oldRec.prioridad !== 'urgente' && newRec.prioridad === 'urgente';
     const removedUrgent = oldRec.prioridad === 'urgente' && newRec.prioridad !== 'urgente';
+    const deadlineChanged = newRec.prioridad !== 'urgente' && oldRec.fecha_limite !== newRec.fecha_limite && Boolean(newRec.fecha_limite);
 
     if (oldRec.titulo && oldRec.titulo !== newRec.titulo) edits.push(`Título: "${newRec.titulo}"`);
     if (becameUrgent) {
@@ -918,7 +961,7 @@ async function handlePropuestaChange(payload) {
     } else if (removedUrgent) {
       edits.push('Se cambió a prioridad normal');
     }
-    if (newRec.prioridad !== 'urgente' && oldRec.fecha_limite !== newRec.fecha_limite && newRec.fecha_limite) {
+    if (deadlineChanged) {
       edits.push(`Fecha límite: ${formatDateTimeVE(newRec.fecha_limite)}`);
     }
     if (oldRec.descripcion !== undefined && oldRec.descripcion !== newRec.descripcion && newRec.descripcion) {
@@ -926,17 +969,21 @@ async function handlePropuestaChange(payload) {
     }
 
     if (edits.length > 0 && shouldProcess(`prop-edit-${newRec.id}`, 6000)) {
-      const targets = await resolveTargetProfiles({
-        userIds: [newRec.disenador_id, newRec.creado_por].filter(Boolean)
-      });
       const detail = edits.join(' · ');
-      await notifyProfiles({
-        profiles: targets,
-        pushTitle: becameUrgent ? `🚨 Diseño URGENTE: ${newRec.titulo}` : `✏️ Propuesta Actualizada: ${newRec.titulo}`,
-        pushBody: detail,
-        waText: `${becameUrgent ? '🚨 *Diseño Marcado con Carácter de Urgencia*' : '✏️ *Propuesta Actualizada*'}\n*Propuesta:* ${newRec.titulo} (${newRec.cliente_empresa})\n${edits.map((e) => `• ${e}`).join('\n')}`,
-        data: { type: 'propuesta', id: newRec.id }
-      });
+      const sendWaToDesigner = (becameUrgent || deadlineChanged) && Boolean(newRec.disenador_id);
+
+      if (newRec.disenador_id) {
+        const designer = await getProfilesByIds([newRec.disenador_id]);
+        await notifyProfiles({
+          profiles: designer,
+          pushTitle: becameUrgent ? `🚨 Diseño URGENTE: ${newRec.titulo}` : `✏️ Propuesta Actualizada: ${newRec.titulo}`,
+          pushBody: detail,
+          waText: sendWaToDesigner
+            ? `${becameUrgent ? '🚨 *Diseño Marcado con Carácter de Urgencia*' : '✏️ *Plazo de Diseño Actualizado*'}\n*Propuesta:* ${newRec.titulo} (${newRec.cliente_empresa})\n${edits.map((e) => `• ${e}`).join('\n')}`
+            : null,
+          data: { type: 'propuesta', id: newRec.id }
+        });
+      }
     }
   }
 }
@@ -966,17 +1013,27 @@ async function handlePropuestaVersionInsert(payload) {
   const fileCount = Array.isArray(ver.archivos) ? ver.archivos.length : 0;
   const notaTxt = ver.notas_disenador ? `\n📝 *Nota:* ${ver.notas_disenador.slice(0, 180)}` : '';
 
-  const targets = await resolveTargetProfiles({
-    userIds: prop.creado_por ? [prop.creado_por] : [],
-    roles: LEADERSHIP_ROLES,
-    excludeUserIds: ver.subido_por ? [ver.subido_por] : []
-  });
+  // WhatsApp SOLO al solicitante (quien creó la propuesta); otros líderes solo Push
+  if (prop.creado_por && prop.creado_por !== ver.subido_por) {
+    const requester = await getProfilesByIds([prop.creado_por]);
+    await notifyProfiles({
+      profiles: requester,
+      pushTitle: `🎨 Diseño v${ver.version_num} Enviado`,
+      pushBody: `${designerName} envió la versión ${ver.version_num} de "${prop.titulo}" (${prop.cliente_empresa}).`,
+      waText: `🎨 *Nuevo Diseño Enviado (v${ver.version_num})*\n*Propuesta:* ${prop.titulo}\n*Cliente:* ${prop.cliente_empresa}\n👤 *Diseñador:* ${designerName}${fileCount ? `\n📎 *Archivos:* ${fileCount}` : ''}${notaTxt}\n\n_Entra a Diseños para revisarlo, aprobarlo o pedir cambios._`,
+      data: { type: 'propuesta', id: prop.id }
+    });
+  }
 
+  const otherLeaders = await resolveTargetProfiles({
+    roles: LEADERSHIP_ROLES,
+    excludeUserIds: [prop.creado_por, ver.subido_por].filter(Boolean)
+  });
   await notifyProfiles({
-    profiles: targets,
+    profiles: otherLeaders,
     pushTitle: `🎨 Diseño v${ver.version_num} Enviado`,
     pushBody: `${designerName} envió la versión ${ver.version_num} de "${prop.titulo}" (${prop.cliente_empresa}).`,
-    waText: `🎨 *Nuevo Diseño Enviado (v${ver.version_num})*\n*Propuesta:* ${prop.titulo}\n*Cliente:* ${prop.cliente_empresa}\n👤 *Diseñador:* ${designerName}${fileCount ? `\n📎 *Archivos:* ${fileCount}` : ''}${notaTxt}\n\n_Entra a Propuestas para revisarlo, aprobarlo o pedir cambios._`,
+    waText: null,
     data: { type: 'propuesta', id: prop.id }
   });
 }
@@ -1005,27 +1062,57 @@ async function handlePropuestaVersionUpdate(payload) {
   const reviewerName = reviewerProfiles[0]?.nombre || 'Dirección';
   const obs = newVer.comentario_revision ? `\n💬 *Observación:* ${newVer.comentario_revision.slice(0, 220)}` : '';
 
-  const targets = await resolveTargetProfiles({
-    userIds: [prop.disenador_id, newVer.subido_por, prop.creado_por].filter(Boolean),
+  const hasAudioReview = Boolean(newVer.audio_revision_path);
+  const changesFooter = hasAudioReview
+    ? '_Entra a Diseños para escuchar el audio y ver los detalles de los cambios._'
+    : '_Entra a Diseños para ver los detalles de los cambios._';
+
+  const designerTargets = await resolveTargetProfiles({
+    userIds: [prop.disenador_id, newVer.subido_por].filter(Boolean),
     excludeUserIds: newVer.revisado_por ? [newVer.revisado_por] : []
   });
 
+  const creatorOnly =
+    prop.creado_por &&
+    prop.creado_por !== newVer.revisado_por &&
+    !designerTargets.some((p) => p.id === prop.creado_por)
+      ? await getProfilesByIds([prop.creado_por])
+      : [];
+
   if (newVer.estado_revision === 'aprobado') {
     await notifyProfiles({
-      profiles: targets,
+      profiles: designerTargets,
       pushTitle: `✅ Diseño v${newVer.version_num} Aprobado`,
       pushBody: `${reviewerName} aprobó "${prop.titulo}" (${prop.cliente_empresa}).`,
       waText: `✅ *Diseño Aprobado (v${newVer.version_num})*\n*Propuesta:* ${prop.titulo}\n*Cliente:* ${prop.cliente_empresa}\n👤 *Aprobado por:* ${reviewerName}${obs}`,
       data: { type: 'propuesta', id: prop.id }
     });
+    if (creatorOnly.length > 0) {
+      await notifyProfiles({
+        profiles: creatorOnly,
+        pushTitle: `✅ Diseño v${newVer.version_num} Aprobado`,
+        pushBody: `${reviewerName} aprobó "${prop.titulo}" (${prop.cliente_empresa}).`,
+        waText: null,
+        data: { type: 'propuesta', id: prop.id }
+      });
+    }
   } else {
     await notifyProfiles({
-      profiles: targets,
+      profiles: designerTargets,
       pushTitle: `🔁 Cambios Solicitados (v${newVer.version_num})`,
       pushBody: `${reviewerName} pidió ajustes en "${prop.titulo}": ${(newVer.comentario_revision || 'Revisa la app').slice(0, 80)}`,
-      waText: `🔁 *Cambios Solicitados (v${newVer.version_num})*\n*Propuesta:* ${prop.titulo}\n*Cliente:* ${prop.cliente_empresa}\n👤 *Por:* ${reviewerName}${obs}\n\n_Revisa los detalles y audios en Propuestas._`,
+      waText: `🔁 *Cambios Solicitados (v${newVer.version_num})*\n*Propuesta:* ${prop.titulo}\n*Cliente:* ${prop.cliente_empresa}\n👤 *Por:* ${reviewerName}${obs}\n\n${changesFooter}`,
       data: { type: 'propuesta', id: prop.id }
     });
+    if (creatorOnly.length > 0) {
+      await notifyProfiles({
+        profiles: creatorOnly,
+        pushTitle: `🔁 Cambios Solicitados (v${newVer.version_num})`,
+        pushBody: `${reviewerName} pidió ajustes en "${prop.titulo}".`,
+        waText: null,
+        data: { type: 'propuesta', id: prop.id }
+      });
+    }
   }
 }
 
@@ -1052,10 +1139,9 @@ async function handlePropuestaMensajeInsert(payload) {
   const autorProfiles = msg.autor_id ? await getProfilesByIds([msg.autor_id]) : [];
   const autorNombre = autorProfiles[0]?.nombre || "Equipo Global's";
 
-  // Doble vía completa: diseñador + solicitante (creado_por) + dirección/comercial (excluyendo al autor)
+  // Mensajes de chat interno: SOLO Push al diseñador y al solicitante (nunca WhatsApp ni spam a otros líderes)
   const recipients = await resolveTargetProfiles({
     userIds: [prop.disenador_id, prop.creado_por].filter(Boolean),
-    roles: LEADERSHIP_ROLES,
     excludeUserIds: msg.autor_id ? [msg.autor_id] : []
   });
 
@@ -1063,25 +1149,22 @@ async function handlePropuestaMensajeInsert(payload) {
 
   let pushTitle = `💬 Mensaje en "${prop.titulo}"`;
   let pushBody = `${autorNombre}: ${(msg.contenido || '').slice(0, 85)}`;
-  let waText = `💬 *Nuevo mensaje en "${prop.titulo}"* (${prop.cliente_empresa})\n👤 *De:* ${autorNombre}\n\n"${(msg.contenido || '').slice(0, 240)}"\n\n_Responde desde Propuestas._`;
 
   if (msg.tipo === 'audio') {
     pushTitle = `🎙️ Nota de voz en "${prop.titulo}"`;
     pushBody = msg.transcripcion
       ? `${autorNombre}: "${msg.transcripcion.slice(0, 85)}"`
       : `${autorNombre} envió una nota de voz.`;
-    waText = `🎙️ *Nueva Nota de Voz en "${prop.titulo}"* (${prop.cliente_empresa})\n👤 *De:* ${autorNombre}${msg.transcripcion ? `\n📝 _"${msg.transcripcion.slice(0, 200)}"_` : ''}\n\n_Escúchala en Propuestas._`;
   } else if (msg.tipo === 'imagen' || msg.tipo === 'archivo') {
     pushTitle = `📎 Archivo en "${prop.titulo}"`;
     pushBody = `${autorNombre} envió un archivo adjunto.`;
-    waText = `📎 *Nuevo Archivo en "${prop.titulo}"* (${prop.cliente_empresa})\n👤 *De:* ${autorNombre}${msg.contenido ? `\n💬 ${msg.contenido}` : ''}\n\n_Revísalo en Propuestas._`;
   }
 
   await notifyProfiles({
     profiles: recipients,
     pushTitle,
     pushBody,
-    waText,
+    waText: null,
     data: { type: 'propuesta', id: prop.id }
   });
 }
@@ -1108,7 +1191,7 @@ async function handleLevantamientoChange(payload) {
       profiles: targets,
       pushTitle: '🗑️ Levantamiento Eliminado',
       pushBody: `Se eliminó la hoja de levantamiento de "${prev.cliente_empresa || 'Cliente'}".`,
-      waText: `🗑️ *Hoja de Levantamiento Eliminada*\n*Cliente:* ${prev.cliente_empresa || 'Sin nombre'}`,
+      waText: null,
       data: { type: 'levantamiento_eliminado', id }
     });
     return;
@@ -1142,7 +1225,7 @@ async function handleLevantamientoChange(payload) {
       profiles: opsTargets,
       pushTitle: '📋 Nueva Hoja de Levantamiento',
       pushBody: `${newRec.cliente_empresa}${newRec.tipo_trabajo ? ` · ${newRec.tipo_trabajo}` : ''}${newRec.medidas ? ` (${newRec.medidas})` : ''}.`,
-      waText: `📋 *Nueva Hoja de Levantamiento*\n*Cliente:* ${newRec.cliente_empresa}${trabTxt}${medidasTxt}${newRec.responsable_nombre ? `\n👤 *Responsable:* ${newRec.responsable_nombre}` : ''}`,
+      waText: null,
       data: { type: 'levantamiento', id: newRec.id }
     });
     return;
@@ -1185,7 +1268,7 @@ async function handleLevantamientoChange(payload) {
         profiles: targets,
         pushTitle: `📋 Levantamiento Actualizado: ${newRec.cliente_empresa}`,
         pushBody: `Se actualizaron medidas, fotos o notas en la hoja de "${newRec.cliente_empresa}".`,
-        waText: `📋 *Hoja de Levantamiento Actualizada*\n*Cliente:* ${newRec.cliente_empresa}${newRec.medidas ? `\n📏 *Medidas:* ${newRec.medidas}` : ''}`,
+        waText: null,
         data: { type: 'levantamiento', id: newRec.id }
       });
     }
