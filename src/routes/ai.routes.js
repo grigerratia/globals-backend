@@ -45,9 +45,9 @@ router.post(
 
       const columnasStr = estados.length > 0
         ? estados.join(', ')
-        : 'Levantamiento Técnico, Diseño y Aprobación, Logística y Materiales, En Fabricación, Instalación y Montaje, Entregado y Cerrado';
+        : 'Sin Asignar';
 
-      const defaultEstado = estadoPredefinido || estados[0] || 'Levantamiento Técnico';
+      const defaultEstado = estadoPredefinido || 'Sin Asignar';
 
       const systemInstruction = `Eres un asistente de clasificación de proyectos para Global's.
 Devuelve SOLO un objeto JSON válido con esta estructura:

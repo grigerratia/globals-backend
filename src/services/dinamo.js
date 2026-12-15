@@ -381,7 +381,13 @@ async function buildLiveSnapshot(user) {
   if (comprasRes.error) console.warn('[DINAMO SNAPSHOT] compras_generales:', comprasRes.error.message);
   if (pendRes?.error) console.warn('[DINAMO SNAPSHOT] pendientes:', pendRes.error.message);
 
-  const columnas = (colsRes.data || []).map((c) => c.nombre);
+  const customCols = (colsRes.data || [])
+    .map((c) => c.nombre)
+    .filter((n) => {
+      const low = String(n || '').trim().toLowerCase();
+      return low && !['sin asignar', 'archivado', 'cancelado', 'cancelado_oculto'].includes(low);
+    });
+  const columnas = ['Sin Asignar', ...customCols];
   const profiles = profsRes.data || [];
   const profMap = new Map(profiles.map((p) => [p.id, p]));
   const emailToId = new Map(profiles.filter((p) => p.email).map((p) => [p.email.toLowerCase(), p.id]));
@@ -831,17 +837,7 @@ async function executeTool(tool, user, snapshot) {
     const { data: pry, error } = await supabase.from('proyectos').select('*').eq('id', match.id).single();
     if (error || !pry) return { reply: 'No encontré ese trabajo en la base de datos.', mutated: false };
 
-    const estados =
-      snapshot.columnas.length > 0
-        ? [...snapshot.columnas]
-        : [
-            'Levantamiento Técnico',
-            'Diseño y Aprobación',
-            'Logística y Materiales',
-            'En Fabricación',
-            'Instalación y Montaje',
-            'Entregado y Cerrado'
-          ];
+    const estados = ['Sin Asignar', ...snapshot.columnas.filter((c) => c !== 'Sin Asignar')];
     if (!estados.includes('Archivado')) estados.push('Archivado');
     if (!estados.includes('Cancelado')) estados.push('Cancelado');
 
@@ -880,7 +876,7 @@ async function executeTool(tool, user, snapshot) {
     if (!isAdminUser) {
       return { reply: 'Solo los administradores y el master pueden crear trabajos.', mutated: false };
     }
-    const estado = args.estado || snapshot.columnas[0] || 'Levantamiento Técnico';
+    const estado = args.estado || 'Sin Asignar';
     const notas = (args.notas || '').trim();
     const encargados = buildDefaultLeaders(snapshot.profiles);
     const nowIso = new Date().toISOString();
@@ -1502,7 +1498,7 @@ async function executeTool(tool, user, snapshot) {
       return { reply: `El levantamiento de **${lev.cliente_empresa}** ya está vinculado a un trabajo.`, mutated: false };
     }
 
-    const columna = args.columna_destino || snapshot.columnas[0] || 'Levantamiento Técnico';
+    const columna = args.columna_destino || 'Sin Asignar';
     const nowIso = new Date().toISOString();
     const titulo = lev.tipo_trabajo
       ? `${lev.tipo_trabajo} - ${lev.cliente_empresa}`
@@ -1698,7 +1694,7 @@ async function executeTool(tool, user, snapshot) {
     }
 
     const nowIso = new Date().toISOString();
-    const columna = args.columna_destino || snapshot.columnas[0] || 'Levantamiento Técnico';
+    const columna = args.columna_destino || 'Sin Asignar';
     const titulo = lead.cliente_empresa && !normalizeMatch(lead.titulo).includes(normalizeMatch(lead.cliente_empresa))
       ? `${lead.titulo} - ${lead.cliente_empresa}`
       : lead.titulo;
