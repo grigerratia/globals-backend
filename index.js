@@ -48,14 +48,27 @@ app.use((err, _req, res, _next) => {
 });
 
 async function ensureDefaultColumn() {
-  const { data, error } = await supabase
-    .from('columnas')
-    .select('nombre')
-    .eq('nombre', 'Levantamiento Técnico');
+  try {
+    const { data, error } = await supabase
+      .from('columnas')
+      .select('nombre, orden')
+      .eq('nombre', 'Sin Asignar')
+      .maybeSingle();
 
-  if (!error && (!data || data.length === 0)) {
-    await supabase.from('columnas').insert([{ nombre: 'Levantamiento Técnico', orden: 1 }]);
-    console.log('[DB] Columna "Levantamiento Técnico" creada.');
+    if (!error && !data) {
+      const { error: insErr } = await supabase
+        .from('columnas')
+        .insert([{ nombre: 'Sin Asignar', orden: 0, dias_defecto: 7 }]);
+      if (!insErr) {
+        console.log('[DB] Columna fija "Sin Asignar" creada (orden 0).');
+      } else if (insErr.code !== '23505') {
+        console.warn('[DB] No se pudo crear columna "Sin Asignar":', insErr.message);
+      }
+    } else if (!error && data && data.orden !== 0) {
+      await supabase.from('columnas').update({ orden: 0 }).eq('nombre', 'Sin Asignar');
+    }
+  } catch (err) {
+    console.warn('[DB] Error verificando columna "Sin Asignar":', err.message);
   }
 }
 

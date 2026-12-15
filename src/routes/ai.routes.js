@@ -1,11 +1,94 @@
 import { Router } from 'express';
 import { env } from '../config/env.js';
+import { supabase } from '../config/supabase.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
 import { generateWithCascade, checkAiRateLimit, safeParseJson, transcribeAudioBuffer } from '../services/ai.js';
 import { processDinamoMessage, resetDinamoUserSession } from '../services/dinamo.js';
 import { getSystemConfig } from '../services/systemConfig.js';
 
 const router = Router();
+
+const COO_REPORTS_CONFIG_ID = 'coo_reports';
+const COO_COOLDOWN_DAYS = 15;
+const COO_COOLDOWN_MS = COO_COOLDOWN_DAYS * 86400000;
+const VALID_COO_PERIODS = ['30d', '90d', 'all'];
+
+function sanitizeCooPeriod(raw) {
+  const clean = String(raw || '').toLowerCase().trim();
+  if (clean === 'month') return '30d';
+  return VALID_COO_PERIODS.includes(clean) ? clean : '30d';
+}
+
+async function loadCooReportsCache() {
+  try {
+    const { data, error } = await supabase
+      .from('app_config')
+      .select('config')
+      .eq('id', COO_REPORTS_CONFIG_ID)
+      .maybeSingle();
+    if (error || !data?.config || typeof data.config !== 'object') return {};
+    return data.config;
+  } catch {
+    return {};
+  }
+}
+
+async function saveCooReportsCache(cacheObj, updatedBy = null) {
+  try {
+    await supabase.from('app_config').upsert({
+      id: COO_REPORTS_CONFIG_ID,
+      config: cacheObj,
+      updated_by: updatedBy || null,
+      updated_at: new Date().toISOString()
+    });
+  } catch (err) {
+    console.warn('[COO REPORT] No se pudo guardar caché en app_config:', err.message);
+  }
+}
+
+function buildCooPeriodStatus(entry, isMaster) {
+  if (!entry || !entry.report || !entry.generated_at) {
+    return {
+      has_report: false,
+      can_generate: true,
+      report: null,
+      model: null,
+      generated_at: null,
+      generated_by_name: null,
+      next_available_at: null,
+      days_remaining: 0
+    };
+  }
+
+  const genMs = new Date(entry.generated_at).getTime();
+  if (Number.isNaN(genMs)) {
+    return {
+      has_report: true,
+      can_generate: true,
+      report: entry.report,
+      model: entry.model || null,
+      generated_at: entry.generated_at,
+      generated_by_name: entry.generated_by_name || null,
+      next_available_at: null,
+      days_remaining: 0
+    };
+  }
+
+  const nextMs = genMs + COO_COOLDOWN_MS;
+  const remainingMs = Math.max(0, nextMs - Date.now());
+  const daysRemaining = remainingMs > 0 ? Math.ceil(remainingMs / 86400000) : 0;
+
+  return {
+    has_report: true,
+    can_generate: Boolean(isMaster) || remainingMs === 0,
+    report: entry.report,
+    model: entry.model || null,
+    generated_at: entry.generated_at,
+    generated_by_name: entry.generated_by_name || null,
+    next_available_at: new Date(nextMs).toISOString(),
+    days_remaining: daysRemaining
+  };
+}
 
 router.post('/generate-title', requireAuth, async (req, res) => {
   try {
@@ -79,12 +162,49 @@ Devuelve SOLO un objeto JSON válido con esta estructura:
   }
 );
 
+router.get(
+  '/coo-report',
+  requireAuth,
+  requireRole('direccion_general', 'director_comercial', 'gerente_operaciones', 'admin_rrhh'),
+  async (req, res) => {
+    try {
+      const isMaster = req.user?.rol === 'master';
+      const cache = await loadCooReportsCache();
+      const periods = {};
+      for (const p of VALID_COO_PERIODS) {
+        periods[p] = buildCooPeriodStatus(cache[p], isMaster);
+      }
+      res.json({
+        cooldown_days: COO_COOLDOWN_DAYS,
+        is_master: isMaster,
+        periods
+      });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  }
+);
+
 router.post(
   '/coo-report',
   requireAuth,
   requireRole('direccion_general', 'director_comercial', 'gerente_operaciones', 'admin_rrhh'),
   async (req, res) => {
     try {
+      const isMaster = req.user?.rol === 'master';
+      const periodKey = sanitizeCooPeriod(req.body?.period);
+      const cache = await loadCooReportsCache();
+      const existingStatus = buildCooPeriodStatus(cache[periodKey], isMaster);
+
+      if (!isMaster && !existingStatus.can_generate) {
+        return res.status(429).json({
+          error: `Ya existe un análisis reciente para este período. Disponible nuevamente en ${existingStatus.days_remaining} día(s).`,
+          period: periodKey,
+          is_master: false,
+          ...existingStatus
+        });
+      }
+
       if (!checkAiRateLimit()) {
         return res.status(429).json({ error: 'Límite temporal de IA alcanzado.' });
       }
@@ -105,7 +225,23 @@ NO repitas los números tal cual ni hagas resúmenes de relleno. Interpreta qué
         maxTokens: 700
       });
 
-      res.json({ report: text, model });
+      const entry = {
+        report: text,
+        model,
+        generated_at: new Date().toISOString(),
+        generated_by: req.user?.id || null,
+        generated_by_name: req.user?.nombre || req.user?.email || 'Dirección'
+      };
+
+      const nextCache = { ...cache, [periodKey]: entry };
+      await saveCooReportsCache(nextCache, req.user?.id);
+
+      const finalStatus = buildCooPeriodStatus(entry, isMaster);
+      res.json({
+        period: periodKey,
+        is_master: isMaster,
+        ...finalStatus
+      });
     } catch (err) {
       res.status(500).json({ error: err.message });
     }

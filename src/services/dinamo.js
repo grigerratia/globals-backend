@@ -881,6 +881,9 @@ async function executeTool(tool, user, snapshot) {
     const encargados = buildDefaultLeaders(snapshot.profiles);
     const nowIso = new Date().toISOString();
 
+    if (estado === 'Sin Asignar') {
+      await supabase.from('columnas').upsert([{ nombre: 'Sin Asignar', orden: 0, dias_defecto: 7 }], { onConflict: 'nombre' });
+    }
     const { data: created, error } = await supabase
       .from('proyectos')
       .insert([
@@ -1533,6 +1536,9 @@ async function executeTool(tool, user, snapshot) {
         comprado: false
       }));
 
+    if (columna === 'Sin Asignar') {
+      await supabase.from('columnas').upsert([{ nombre: 'Sin Asignar', orden: 0, dias_defecto: 7 }], { onConflict: 'nombre' });
+    }
     const { data: created, error } = await supabase
       .from('proyectos')
       .insert([
@@ -1699,6 +1705,9 @@ async function executeTool(tool, user, snapshot) {
       ? `${lead.titulo} - ${lead.cliente_empresa}`
       : lead.titulo;
 
+    if (columna === 'Sin Asignar') {
+      await supabase.from('columnas').upsert([{ nombre: 'Sin Asignar', orden: 0, dias_defecto: 7 }], { onConflict: 'nombre' });
+    }
     const { data: created, error } = await supabase
       .from('proyectos')
       .insert([
