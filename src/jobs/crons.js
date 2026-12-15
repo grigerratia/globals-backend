@@ -4,6 +4,9 @@ import { getProfilesByIds, notifyProfiles } from '../services/notifications.js';
 
 const ROLES_PHASE_KEYWORDS = {
   disenador: ['diseño', 'diseno'],
+  lider_creativo: ['diseño', 'diseno'],
+  especialista_produccion: ['fabricación', 'fabricacion', 'producción', 'instalación', 'instalacion', 'montaje'],
+  especialista_impresion: ['impresión', 'impresion', 'producción', 'fabricación'],
   instalacion: ['instalación', 'instalacion', 'montaje'],
   fabricacion: ['fabricación', 'fabricacion', 'producción'],
   logistica: ['logística', 'logistica', 'material'],

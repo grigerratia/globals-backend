@@ -126,7 +126,7 @@ router.post(
 router.get(
   '/api/goals/designers',
   requireAuth,
-  requireRole('direccion_general', 'director_comercial', 'gerente_operaciones', 'admin_rrhh', 'disenador'),
+  requireRole('direccion_general', 'director_comercial', 'gerente_operaciones', 'admin_rrhh', 'disenador', 'lider_creativo'),
   async (req, res) => {
     try {
       const isAdmin = ['master', 'direccion_general', 'director_comercial', 'gerente_operaciones', 'admin_rrhh'].includes(

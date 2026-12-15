@@ -16,14 +16,21 @@ const router = Router();
 
 const ROLE_CARGOS = {
   master: 'Masterusuario',
-  direccion_general: 'Dirección General',
   director_comercial: 'Director Comercial',
   gerente_operaciones: 'Gerente de Operaciones',
-  asistente_operaciones: 'Asistente de Operaciones',
+  asistente_operaciones: 'Asistente del Gerente de Operaciones',
   admin_rrhh: 'Líder Administrativo y RRHH',
-  disenador: 'Diseño',
+  asistente_administrativo: 'Asistente Administrativo',
+  lider_creativo: 'Líder Creativo',
+  disenador: 'Diseñador',
+  logistica: 'Coordinador Logístico',
+  especialista_produccion: 'Especialista de Producción',
+  especialista_impresion: 'Especialista de Impresión',
+  sistema: 'Sistema',
+  eventual: 'Eventual',
+  // Legacy compatibles para usuarios ya existentes
+  direccion_general: 'Dirección General',
   ventas: 'Ventas',
-  logistica: 'Logística',
   fabricacion: 'Fabricación',
   instalacion: 'Instalación',
   pendiente: 'Pendiente de Aprobación'
@@ -99,7 +106,14 @@ router.post(
         .select()
         .single();
 
-      if (profErr) throw profErr;
+      if (profErr) {
+        // Si falla el perfil (por ejemplo, una restricción de BD), revertir el usuario Auth para no dejar huérfanos
+        await supabase.auth.admin.deleteUser(userId).catch(() => {});
+        if (profErr.code === '23514' || /profiles_rol_check/i.test(profErr.message || '')) {
+          throw new Error('Falta ejecutar supabase_roles_update.sql en Supabase para habilitar los nuevos roles.');
+        }
+        throw profErr;
+      }
 
       await notifyRoles({
         roles: ['admin_rrhh', 'direccion_general', 'master'],
@@ -162,7 +176,12 @@ router.patch(
         .select()
         .single();
 
-      if (updErr) throw updErr;
+      if (updErr) {
+        if (updErr.code === '23514' || /profiles_rol_check/i.test(updErr.message || '')) {
+          throw new Error('Falta ejecutar supabase_roles_update.sql en Supabase para habilitar los nuevos roles.');
+        }
+        throw updErr;
+      }
       res.json({ ok: true, user: updated });
     } catch (err) {
       res.status(400).json({ error: err.message });

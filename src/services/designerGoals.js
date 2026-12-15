@@ -103,12 +103,12 @@ export async function computeDesignerGoalsProgress({ config = null, fromIso = nu
   const endMs = toIso ? new Date(toIso).getTime() : startMs + (cfg.periodo_dias || DEFAULT_PERIODO_DIAS) * DAY_MS;
   const endIso = new Date(endMs).toISOString();
 
-  // 1. Diseñadores activos
+  // 1. Diseñadores activos (incluye Líder Creativo)
   const { data: designers, error: desErr } = await supabase
     .from('profiles')
     .select('id, nombre, email, telefono')
     .eq('activo', true)
-    .eq('rol', 'disenador')
+    .in('rol', ['disenador', 'lider_creativo'])
     .order('nombre', { ascending: true });
 
   if (desErr) throw new Error(desErr.message);

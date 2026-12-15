@@ -467,7 +467,7 @@ async function buildLiveSnapshot(user) {
   });
 
   const disenadores = profiles
-    .filter((p) => p.rol === 'disenador' || /diseñ|disen/i.test(p.cargo || ''))
+    .filter((p) => p.rol === 'disenador' || p.rol === 'lider_creativo' || /diseñ|disen|creativo/i.test(p.cargo || ''))
     .map((d) => {
       const carga_propuestas = propCarga[d.id] || 0;
       const carga_proyectos = proyCarga[d.id] || 0;
