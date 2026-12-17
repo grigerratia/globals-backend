@@ -128,17 +128,18 @@ router.post(
 router.get(
   '/api/goals/designers',
   requireAuth,
-  requireRole('direccion_general', 'director_comercial', 'gerente_operaciones', 'admin_rrhh', 'disenador', 'lider_creativo'),
+  requireRole('direccion_general', 'director_comercial', 'gerente_operaciones', 'asistente_operaciones', 'admin_rrhh', 'disenador', 'lider_creativo'),
   async (req, res) => {
     try {
       const isAdmin = ['master', 'direccion_general', 'director_comercial', 'gerente_operaciones', 'admin_rrhh'].includes(
         req.user?.rol
       );
+      const canSeeAllGoals = isAdmin || ['asistente_operaciones', 'lider_creativo'].includes(req.user?.rol);
       const [progress, historial] = await Promise.all([
         computeDesignerGoalsProgress(),
         isAdmin ? getRecentGoalReports(5) : Promise.resolve([])
       ]);
-      const resumen = isAdmin
+      const resumen = canSeeAllGoals
         ? progress.resumen
         : (progress.resumen || []).filter((r) => String(r.id) === String(req.user?.id));
       res.json({ ...progress, resumen, historial });
