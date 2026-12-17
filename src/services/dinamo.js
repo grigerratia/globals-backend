@@ -877,11 +877,15 @@ ${modulesDesc}
   2. Para días concretos usa la fecha YYYY-MM-DD exacta del CALENDARIO EXACTO.
   3. Para fechas ambiguas ("la semana que viene", "en dos semanas", "próximo mes") usa el MIÉRCOLES del CALENDARIO EXACTO.
   4. Solo el creador (es_creador: true) puede editar o eliminar un pendiente; el asignado solo puede marcarlo completado.
-- EN LEVANTAMIENTOS (POR ENCARGO — FECHA LÍMITE OBLIGATORIA):
-  1. Si el usuario encarga un levantamiento a otra persona del Equipo (responsable diferente al usuario actual) y NO especificó para cuándo debe estar listo, NO llames a "crear_levantamiento" ni a "lead_a_levantamiento" todavía: devuelve "tools": [] y pregúntale brevemente "¿Para cuándo debe estar listo el levantamiento de [Empresa] para [Nombre]?". Cuando el usuario responda la fecha en el siguiente mensaje, recupera todos los datos del turno anterior y ejecuta la herramienta con "fecha_limite" del CALENDARIO EXACTO.
-  2. Si el usuario SÍ indicó la fecha límite (o el levantamiento es para sí mismo), ejecuta inmediatamente "crear_levantamiento" con responsable_id, responsable_nombre y fecha_limite.
-  3. Al crear o reasignar un levantamiento a otra persona del Equipo, el sistema le enviará automáticamente Push y WhatsApp con los datos del sitio y su fecha límite para que lo llene en campo.
-  4. Usa "editar_levantamiento" para reasignar responsable, cambiar fecha_limite o actualizar medidas, ubicación, contacto, materiales o notas de un levantamiento existente.
+- EN LEVANTAMIENTOS (POR ENCARGO → PENDIENTE):
+  1. Cuando el usuario ordene o encargue hacer un levantamiento futuro en sitio (ej. "Kristian, haz el levantamiento de Farmatodo mañana", "Hay que ir a medir en..."), NO llames a "crear_levantamiento" (la hoja de levantamiento la llena el técnico en sitio y sus observaciones técnicas no deben mezclarse con la orden dictada).
+  2. Si se encarga a otra persona del Equipo y NO especificó para cuándo debe estar listo, devuelve "tools": [] y pregúntale brevemente "¿Para cuándo debe estar listo el levantamiento de [Empresa] para [Nombre]?". Cuando el usuario responda la fecha en el siguiente mensaje, combina los datos del turno anterior y ejecuta "crear_pendiente".
+  3. Una vez conocida la fecha (o si es para el mismo usuario), llama a "crear_pendiente" con:
+     * titulo: debe empezar con "Levantamiento: [Empresa]" o "Levantamiento: [Empresa] · [Tipo de trabajo]" (sin saludos ni nombre del empleado).
+     * descripcion: conserva el detalle completo de la orden dictada.
+     * responsable_id, responsable_nombre y fecha_limite del CALENDARIO EXACTO.
+  4. Reserva "crear_levantamiento" únicamente cuando el usuario esté registrando datos técnicos reales ya tomados en campo (medidas, materiales sugeridos, ubicación) y NUNCA pongas transcripciones conversacionales de órdenes en "notas" de un levantamiento.
+  5. Usa "editar_levantamiento" para actualizar levantamientos existentes.
 
 ${toolsSection}
 
@@ -1734,6 +1738,76 @@ async function executeTool(tool, user, snapshot, context = {}) {
     const assignedName = respProfile?.nombre || user.nombre || user.email;
     const isDelegated = Boolean(assignedId && assignedId !== user.id);
     const fechaLimiteIso = parseCaracasDeadline(args.fecha_limite, args.dias_limite ?? null);
+    const hasTechnicalFieldData = Boolean(
+      String(args.medidas || '').trim() || String(args.materiales_sugeridos || '').trim()
+    );
+
+    // Red de seguridad: si se delega un levantamiento futuro sin datos técnicos reales de campo,
+    // crear un Pendiente con transcripción/audio y fecha límite obligatoria para no contaminar notas del levantamiento.
+    if (isDelegated && !hasTechnicalFieldData) {
+      if (!fechaLimiteIso) {
+        return {
+          reply: `Entendido, le asignaré el levantamiento de **${empresa}** a **${assignedName}**. ¿Para cuándo debe estar listo?`,
+          mutated: false
+        };
+      }
+
+      const tipoTrabajoTxt = args.tipo_trabajo ? String(args.tipo_trabajo).trim() : '';
+      const pendTitulo = `Levantamiento: ${empresa}${tipoTrabajoTxt ? ` · ${tipoTrabajoTxt}` : ''}`;
+      const rawVoice = String(context?.voiceTranscript || '').trim();
+      const modelDesc = [
+        args.ubicacion ? `Ubicación: ${String(args.ubicacion).trim()}` : '',
+        args.cliente_nombre ? `Contacto: ${String(args.cliente_nombre).trim()}` : '',
+        args.cliente_telefono ? `Teléfono: ${String(args.cliente_telefono).trim()}` : '',
+        args.notas ? String(args.notas).trim() : ''
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      let finalDesc = modelDesc;
+      if (rawVoice && (!modelDesc || modelDesc.length < Math.floor(rawVoice.length * 0.75))) {
+        finalDesc = rawVoice;
+      }
+
+      const { data: createdPend, error: pendErr } = await supabase
+        .from('pendientes')
+        .insert([
+          {
+            user_id: user.id,
+            responsable_id: assignedId,
+            responsable_nombre: assignedName,
+            creado_por_nombre: user.nombre || '',
+            titulo: pendTitulo,
+            descripcion: finalDesc,
+            fecha_limite: fechaLimiteIso,
+            levantamiento_id: null,
+            levantamiento_label: '',
+            imagenes: [],
+            completado: false
+          }
+        ])
+        .select('id, titulo, fecha_limite, responsable_id, responsable_nombre')
+        .single();
+
+      if (pendErr) throw pendErr;
+
+      await writeAudit(user, 'Creó Pendiente de Levantamiento (Dinamo)', {
+        pendiente_id: createdPend.id,
+        titulo: createdPend.titulo,
+        responsable: assignedName,
+        fecha_limite: fechaLimiteIso
+      });
+
+      const limiteTxt = fechaLimiteIso
+        ? ` con límite ${new Date(fechaLimiteIso).toLocaleDateString('es-VE', { day: '2-digit', month: 'short', timeZone: 'America/Caracas' })}`
+        : '';
+
+      return {
+        reply: `Listo, le creé el pendiente de levantamiento a **${assignedName}** para **${empresa}**${limiteTxt}. Desde allí podrá escuchar las indicaciones y abrir la hoja de levantamiento.`,
+        mutated: true,
+        createdPendienteId: createdPend.id
+      };
+    }
 
     // Regla obligatoria: un levantamiento encargado a otro usuario requiere fecha límite
     if (isDelegated && !fechaLimiteIso) {
@@ -2448,6 +2522,18 @@ async function executeTool(tool, user, snapshot, context = {}) {
       if (!modelDesc || modelDesc.length < Math.floor(rawVoice.length * 0.75)) {
         finalDesc = rawVoice;
       }
+    }
+
+    const isDelegatedLevTask =
+      isAdminUser &&
+      respProfile &&
+      respProfile.id !== user.id &&
+      /\blevantamiento\b/i.test(`${titulo} ${finalDesc}`);
+    if (isDelegatedLevTask && !fechaLimiteIso) {
+      return {
+        reply: `Entendido, le asignaré el pendiente de levantamiento a **${respProfile.nombre || respProfile.email}**. ¿Para cuándo debe estar listo?`,
+        mutated: false
+      };
     }
 
     const { data: created, error } = await supabase

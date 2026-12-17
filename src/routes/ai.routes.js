@@ -533,7 +533,8 @@ Devuelve ÚNICAMENTE un JSON válido con esta estructura exacta:
 
 REGLA CRÍTICA SOBRE FECHA:
 - Si el usuario NO mencionó fecha ni plazo temporal en el audio, devuelve SIEMPRE "fecha_limite": null. Nunca inventes una fecha por defecto.
-- Si mencionó un día ("hoy", "mañana", "el lunes", "el viernes") o plazo ambiguo ("la semana que viene", "en dos semanas"), calcula el YYYY-MM-DD exacto del CALENDARIO EXACTO.`;
+- Si mencionó un día ("hoy", "mañana", "el lunes", "el viernes") o plazo ambiguo ("la semana que viene", "en dos semanas"), calcula el YYYY-MM-DD exacto del CALENDARIO EXACTO.
+- Si la tarea trata de hacer un levantamiento técnico, conserva la palabra "Levantamiento" al inicio del título (ej. "Levantamiento: Farmatodo").`;
 
     let parsed = null;
     try {
