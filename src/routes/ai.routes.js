@@ -258,7 +258,7 @@ router.post(
         return res.status(429).json({ error: 'Demasiadas consultas seguidas. Espera un momento.' });
       }
 
-      const { message, reset = false } = req.body;
+      const { message, reset = false, voiceTranscript = null } = req.body;
       if (!message || !String(message).trim()) {
         return res.status(400).json({ error: 'El mensaje está vacío.' });
       }
@@ -266,7 +266,8 @@ router.post(
       const result = await processDinamoMessage({
         user: req.user,
         message: String(message).trim(),
-        reset: Boolean(reset)
+        reset: Boolean(reset),
+        voiceTranscript: voiceTranscript ? String(voiceTranscript).trim() : null
       });
 
       res.json(result);

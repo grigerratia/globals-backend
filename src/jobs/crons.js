@@ -20,7 +20,7 @@ export function startCronJobs() {
   cron.schedule('15 8 * * *', async () => {
     console.log('[CRON 8:15AM] Ejecutando resumen diario (proyectos + diseños + pendientes)...');
     try {
-      const [proyRes, propRes, pendRes] = await Promise.all([
+      const [proyRes, propRes, pendRes, levRes] = await Promise.all([
         supabase
           .from('proyectos')
           .select('*')
@@ -34,12 +34,22 @@ export function startCronJobs() {
           .from('pendientes')
           .select('id, user_id, responsable_id, titulo, fecha_limite')
           .eq('completado', false)
-          .order('fecha_limite', { ascending: true, nullsFirst: false })
+          .order('fecha_limite', { ascending: true, nullsFirst: false }),
+        supabase
+          .from('levantamientos')
+          .select('*')
+          .eq('estado', 'pendiente')
+          .not('responsable_id', 'is', null)
       ]);
 
       const proyectos = proyRes.error ? [] : proyRes.data || [];
       const propuestas = propRes.error ? [] : propRes.data || [];
       const pendientes = pendRes.error ? [] : pendRes.data || [];
+      const levantamientosPend = (levRes.error ? [] : levRes.data || []).filter((lv) => {
+        const hasMedidas = Boolean(String(lv.medidas || '').trim());
+        const hasFotos = Array.isArray(lv.fotos) && lv.fotos.length > 0;
+        return !hasMedidas && !hasFotos;
+      });
 
       if (pendRes.error) {
         console.warn('[CRON 8:15AM] No se pudieron leer pendientes:', pendRes.error.message);
@@ -48,7 +58,7 @@ export function startCronJobs() {
         console.warn('[CRON 8:15AM] No se pudieron leer propuestas de diseño:', propRes.error.message);
       }
 
-      if (!proyectos.length && !propuestas.length && !pendientes.length) return;
+      if (!proyectos.length && !propuestas.length && !pendientes.length && !levantamientosPend.length) return;
 
       const hoyNorm = new Date();
       hoyNorm.setHours(0, 0, 0, 0);
@@ -114,6 +124,14 @@ export function startCronJobs() {
         pendientesByUser.get(targetId).push(t);
       }
 
+      const levsByUser = new Map();
+      for (const lv of levantamientosPend) {
+        if (!lv.responsable_id) continue;
+        allUserIds.add(lv.responsable_id);
+        if (!levsByUser.has(lv.responsable_id)) levsByUser.set(lv.responsable_id, []);
+        levsByUser.get(lv.responsable_id).push(lv);
+      }
+
       if (allUserIds.size === 0) return;
 
       const profiles = await getProfilesByIds([...allUserIds]);
@@ -177,14 +195,26 @@ export function startCronJobs() {
           }
         }
 
+        const userLevs = levsByUser.get(profile.id) || [];
+        const levsPorLlenar = userLevs.map((lv) => {
+          const base = lv.tipo_trabajo ? `${lv.cliente_empresa} — ${lv.tipo_trabajo}` : lv.cliente_empresa;
+          if (!lv.fecha_limite) return base;
+          const limTxt = formatLimit(lv.fecha_limite);
+          const overdue = new Date(lv.fecha_limite).getTime() < now;
+          return `${base} (${overdue ? 'Vencido · ' : 'límite: '}${limTxt})`;
+        });
+
         const hasProyectos = retrasados.length > 0 || atencion.length > 0 || activos.length > 0;
         const hasDisenos = userPropuestas.length > 0;
         const hasPendientes = userPendientes.length > 0;
-        if (!hasProyectos && !hasDisenos && !hasPendientes) continue;
+        const hasLevs = levsPorLlenar.length > 0;
+        if (!hasProyectos && !hasDisenos && !hasPendientes && !hasLevs) continue;
 
         const sections = [];
         if (disenosUrgentes.length) sections.push(`🚨 *DISEÑOS CON CARÁCTER DE URGENCIA*:\n- ${disenosUrgentes.join('\n- ')}`);
         if (disenosNormales.length) sections.push(`🎨 *DISEÑOS PENDIENTES*:\n- ${disenosNormales.join('\n- ')}`);
+
+        if (levsPorLlenar.length) sections.push(`📋 *LEVANTAMIENTOS POR LLENAR*:\n- ${levsPorLlenar.join('\n- ')}`);
 
         if (retrasados.length) sections.push(`❌ *PROYECTOS RETRASADOS*:\n- ${retrasados.join('\n- ')}`);
         if (atencion.length) sections.push(`⚡ *PROYECTOS QUE REQUIEREN TU ATENCIÓN HOY*:\n- ${atencion.join('\n- ')}`);
@@ -196,6 +226,7 @@ export function startCronJobs() {
 
         const partsIntro = [];
         if (hasDisenos) partsIntro.push('diseños');
+        if (hasLevs) partsIntro.push('levantamientos');
         if (hasProyectos) partsIntro.push('proyectos');
         if (hasPendientes) partsIntro.push('pendientes');
         const intro = `Aquí tienes tu resumen de ${partsIntro.join(', ')} para hoy:`;

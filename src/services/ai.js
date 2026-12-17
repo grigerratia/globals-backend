@@ -290,7 +290,7 @@ export async function transcribeAudioBuffer({
 
       const groqRes = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
         method: 'POST',
-        signal: AbortSignal.timeout(12000),
+        signal: AbortSignal.timeout(45000),
         headers: { Authorization: `Bearer ${env.groqApiKey}` },
         body: formData
       });
@@ -313,7 +313,7 @@ export async function transcribeAudioBuffer({
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${transcribeModel}:generateContent?key=${apiKey}`;
       const gemRes = await fetch(url, {
         method: 'POST',
-        signal: AbortSignal.timeout(12000),
+        signal: AbortSignal.timeout(45000),
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           contents: [{

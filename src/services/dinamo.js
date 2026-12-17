@@ -182,6 +182,17 @@ function parseDateOnly(value) {
   return null;
 }
 
+function phoneticFoldEs(str) {
+  return normalizeMatch(str)
+    .replace(/qu(?=[ei])/g, 'k')
+    .replace(/c(?=[aou])/g, 'k')
+    .replace(/c(?=[ei])/g, 's')
+    .replace(/z/g, 's')
+    .replace(/v/g, 'b')
+    .replace(/ll/g, 'y')
+    .replace(/h/g, '');
+}
+
 function findProfileInSnapshot(profiles = [], idArg = null, nameArg = null) {
   if (idArg) {
     const byId = profiles.find((p) => String(p.id) === String(idArg).trim());
@@ -189,12 +200,55 @@ function findProfileInSnapshot(profiles = [], idArg = null, nameArg = null) {
   }
   const needle = normalizeMatch(nameArg || idArg);
   if (!needle) return null;
-  return (
+
+  const exactOrSub =
     profiles.find((p) => normalizeMatch(p.nombre) === needle) ||
     profiles.find((p) => normalizeMatch(p.nombre).includes(needle)) ||
-    profiles.find((p) => normalizeMatch(p.email).includes(needle)) ||
-    null
-  );
+    profiles.find((p) => normalizeMatch(p.email).includes(needle));
+  if (exactOrSub) return exactOrSub;
+
+  const needleTokens = needle.split(/\s+/).filter((t) => t.length >= 2);
+  if (needleTokens.length > 0) {
+    const byTokens = profiles.find((p) => {
+      const pTokens = normalizeMatch(p.nombre).split(/\s+/);
+      return needleTokens.every((nt) => pTokens.some((pt) => pt.startsWith(nt)));
+    });
+    if (byTokens) return byTokens;
+  }
+
+  // Fallback fonético en español (ej. "Cristian" -> "Kristian", "Vazquez" -> "Vasquez")
+  const foldedNeedle = phoneticFoldEs(needle);
+  if (foldedNeedle.length >= 3) {
+    const byPhonetic =
+      profiles.find((p) => phoneticFoldEs(p.nombre) === foldedNeedle) ||
+      profiles.find((p) => phoneticFoldEs(p.nombre).includes(foldedNeedle));
+    if (byPhonetic) return byPhonetic;
+  }
+
+  return null;
+}
+
+function isMissingFechaLimiteColError(err) {
+  return Boolean(err) && (err.code === '42703' || err.code === 'PGRST204' || /fecha_limite/i.test(err.message || ''));
+}
+
+function stripFechaLimiteWithNoteFallback(row) {
+  const copy = { ...row };
+  const fl = copy.fecha_limite;
+  delete copy.fecha_limite;
+  if (fl) {
+    const limTxt = new Date(fl).toLocaleDateString('es-VE', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      timeZone: 'America/Caracas'
+    });
+    const baseNotas = String(copy.notas || '').trim();
+    if (!baseNotas.includes(limTxt)) {
+      copy.notas = [baseNotas, `Fecha límite: ${limTxt}`].filter(Boolean).join('\n');
+    }
+  }
+  return copy;
 }
 
 function findProyectoInSnapshot(proyectos = [], idArg = null, queryArg = null) {
@@ -356,7 +410,7 @@ async function buildLiveSnapshot(user) {
         .neq('rol', 'pendiente'),
       supabase
         .from('levantamientos')
-        .select('id, cliente_empresa, cliente_nombre, tipo_trabajo, medidas, ubicacion, responsable_nombre, estado, proyecto_id, propuesta_id, created_at')
+        .select('*')
         .neq('estado', 'archivado')
         .order('created_at', { ascending: false })
         .limit(35),
@@ -503,6 +557,7 @@ async function buildLiveSnapshot(user) {
     medidas: lv.medidas || '',
     ubicacion: lv.ubicacion || '',
     responsable: lv.responsable_nombre || '',
+    fecha_limite: lv.fecha_limite || null,
     estado: lv.estado,
     proyecto_id: lv.proyecto_id || null,
     propuesta_id: lv.propuesta_id || null
@@ -621,6 +676,7 @@ function buildSystemInstruction(user, snapshot) {
     medidas: lv.medidas,
     ubicacion: lv.ubicacion,
     responsable: lv.responsable,
+    fecha_limite: lv.fecha_limite || null,
     estado: !isMasterUser && lv.estado === 'en_proyecto' ? 'pendiente' : lv.estado
   }));
 
@@ -666,13 +722,13 @@ function buildSystemInstruction(user, snapshot) {
   - Para asignar diseñador usa su id de Diseñadores en disenador_id y/o su nombre en disenador_nombre (si piden "el más libre", elige el de menor carga_total).
   - Para la fecha usa el CALENDARIO EXACTO (YYYY-MM-DD o YYYY-MM-DDTHH:mm si indican hora). Si dicen "urgente" sin fecha, envía prioridad: "urgente", fecha_limite: null, dias_limite: null. Si no mencionan ni fecha ni urgencia, envía fecha_limite: null y dias_limite: 2.
 11. "editar_propuesta": { "propuesta_id": "uuid"|null, "titulo_actual": string|null, "titulo": string|null, "cliente_empresa": string|null, "cliente_contacto": string|null, "cliente_telefono": string|null, "ubicacion": string|null, "descripcion": string|null, "prioridad": "baja"|"normal"|"alta"|"urgente"|null, "disenador_id": "uuid"|null, "disenador_nombre": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|"null"|null }
-12. "crear_levantamiento": { "cliente_empresa": "string", "tipo_trabajo": string|null, "medidas": string|null, "ubicacion": string|null, "cliente_nombre": string|null, "cliente_telefono": string|null, "materiales_sugeridos": string|null, "notas": string|null, "responsable_id": "uuid"|null, "responsable_nombre": string|null }
-13. "editar_levantamiento": { "levantamiento_id": "uuid"|null, "cliente_empresa_actual": string|null, "cliente_empresa": string|null, "tipo_trabajo": string|null, "medidas": string|null, "ubicacion": string|null, "cliente_nombre": string|null, "cliente_telefono": string|null, "materiales_sugeridos": string|null, "notas": string|null, "responsable_id": "uuid"|null, "responsable_nombre": string|null }
+12. "crear_levantamiento": { "cliente_empresa": "string", "tipo_trabajo": string|null, "medidas": string|null, "ubicacion": string|null, "cliente_nombre": string|null, "cliente_telefono": string|null, "materiales_sugeridos": string|null, "notas": string|null, "responsable_id": "uuid"|null, "responsable_nombre": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|null, "dias_limite": number|null }
+13. "editar_levantamiento": { "levantamiento_id": "uuid"|null, "cliente_empresa_actual": string|null, "cliente_empresa": string|null, "tipo_trabajo": string|null, "medidas": string|null, "ubicacion": string|null, "cliente_nombre": string|null, "cliente_telefono": string|null, "materiales_sugeridos": string|null, "notas": string|null, "responsable_id": "uuid"|null, "responsable_nombre": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|"null"|null }
 14. "levantamiento_a_propuesta": { "levantamiento_id": "uuid"|null, "cliente_empresa": string|null, "disenador_id": "uuid"|null, "disenador_nombre": string|null }
 15. "levantamiento_a_proyecto": { "levantamiento_id": "uuid"|null, "cliente_empresa": string|null, "columna_destino": string|null }
 16. "crear_lead": { "titulo": "string", "cliente_empresa": string|null, "cliente_nombre": string|null, "cliente_telefono": string|null, "notas": string|null }
 17. "actualizar_lead": { "lead_id": "uuid"|null, "query": string|null, "estado": "nuevo"|"contactado"|null, "notas": string|null }
-18. "lead_a_levantamiento": { "lead_id": "uuid"|null, "query": string|null, "responsable_id": "uuid"|null, "responsable_nombre": string|null }
+18. "lead_a_levantamiento": { "lead_id": "uuid"|null, "query": string|null, "responsable_id": "uuid"|null, "responsable_nombre": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|null, "dias_limite": number|null }
 19. "lead_a_proyecto": { "lead_id": "uuid"|null, "query": string|null, "columna_destino": string|null }
 20. "configurar_meta_diseno": { "meta_cantidad": number|null, "periodo_dias": number|null, "activo": boolean|null, "reiniciar_periodo": boolean }
 21. "enviar_reporte_metas": {}
@@ -687,12 +743,12 @@ function buildSystemInstruction(user, snapshot) {
   - Para asignar diseñador usa su id de Diseñadores en disenador_id y/o su nombre en disenador_nombre (si piden "el más libre", elige el de menor carga_total).
   - Para la fecha usa el CALENDARIO EXACTO (YYYY-MM-DD o YYYY-MM-DDTHH:mm si indican hora). Si dicen "urgente" sin fecha, envía prioridad: "urgente", fecha_limite: null, dias_limite: null. Si no mencionan ni fecha ni urgencia, envía fecha_limite: null y dias_limite: 2.
 4. "editar_propuesta": { "propuesta_id": "uuid"|null, "titulo_actual": string|null, "titulo": string|null, "cliente_empresa": string|null, "cliente_contacto": string|null, "cliente_telefono": string|null, "ubicacion": string|null, "descripcion": string|null, "prioridad": "baja"|"normal"|"alta"|"urgente"|null, "disenador_id": "uuid"|null, "disenador_nombre": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|"null"|null }
-5. "crear_levantamiento": { "cliente_empresa": "string", "tipo_trabajo": string|null, "medidas": string|null, "ubicacion": string|null, "cliente_nombre": string|null, "cliente_telefono": string|null, "materiales_sugeridos": string|null, "notas": string|null, "responsable_id": "uuid"|null, "responsable_nombre": string|null }
-6. "editar_levantamiento": { "levantamiento_id": "uuid"|null, "cliente_empresa_actual": string|null, "cliente_empresa": string|null, "tipo_trabajo": string|null, "medidas": string|null, "ubicacion": string|null, "cliente_nombre": string|null, "cliente_telefono": string|null, "materiales_sugeridos": string|null, "notas": string|null, "responsable_id": "uuid"|null, "responsable_nombre": string|null }
+5. "crear_levantamiento": { "cliente_empresa": "string", "tipo_trabajo": string|null, "medidas": string|null, "ubicacion": string|null, "cliente_nombre": string|null, "cliente_telefono": string|null, "materiales_sugeridos": string|null, "notas": string|null, "responsable_id": "uuid"|null, "responsable_nombre": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|null, "dias_limite": number|null }
+6. "editar_levantamiento": { "levantamiento_id": "uuid"|null, "cliente_empresa_actual": string|null, "cliente_empresa": string|null, "tipo_trabajo": string|null, "medidas": string|null, "ubicacion": string|null, "cliente_nombre": string|null, "cliente_telefono": string|null, "materiales_sugeridos": string|null, "notas": string|null, "responsable_id": "uuid"|null, "responsable_nombre": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|"null"|null }
 7. "levantamiento_a_propuesta": { "levantamiento_id": "uuid"|null, "cliente_empresa": string|null, "disenador_id": "uuid"|null, "disenador_nombre": string|null }
 8. "crear_lead": { "titulo": "string", "cliente_empresa": string|null, "cliente_nombre": string|null, "cliente_telefono": string|null, "notas": string|null }
 9. "actualizar_lead": { "lead_id": "uuid"|null, "query": string|null, "estado": "nuevo"|"contactado"|null, "notas": string|null }
-10. "lead_a_levantamiento": { "lead_id": "uuid"|null, "query": string|null, "responsable_id": "uuid"|null, "responsable_nombre": string|null }
+10. "lead_a_levantamiento": { "lead_id": "uuid"|null, "query": string|null, "responsable_id": "uuid"|null, "responsable_nombre": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|null, "dias_limite": number|null }
 11. "configurar_meta_diseno": { "meta_cantidad": number|null, "periodo_dias": number|null, "activo": boolean|null, "reiniciar_periodo": boolean }
 12. "enviar_reporte_metas": {}
 13. "crear_pendiente": { "titulo": "string", "descripcion": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|null, "dias_limite": number|null, "responsable_id": "uuid"|null, "responsable_nombre": string|null, "levantamiento_id": "uuid"|null, "levantamiento_cliente": string|null }
@@ -718,14 +774,15 @@ ${modulesDesc}
 - NUNCA modifiques ni borres comentarios de otros usuarios ni cambies roles de usuarios.
 - Si preguntan qué diseñador está más libre, usa "carga_total" de Diseñadores.
 - EN PENDIENTES (MUY IMPORTANTE):
-  1. Si el usuario habla dirigiéndose a alguien del Equipo (ej: "Kristian, hay que revisar..."), asígnalo en responsable_id y responsable_nombre y DEJA EL TÍTULO LIMPIO SIN EL NOMBRE NI SALUDO.
+  1. El usuario suele dictar audios largos hablando directamente como si conversara con el empleado (ej: "Kristian, hazme el favor de revisar..."). Identifica SIEMPRE a la persona mencionada en Equipo (por primer nombre, apellido o pronunciación parecida), asígnala en responsable_id y responsable_nombre, pon un TÍTULO CORTO Y CLARO SIN EL NOMBRE NI SALUDO, y conserva el detalle completo de la orden en "descripcion".
   2. Para días concretos usa la fecha YYYY-MM-DD exacta del CALENDARIO EXACTO.
   3. Para fechas ambiguas ("la semana que viene", "en dos semanas", "próximo mes") usa el MIÉRCOLES del CALENDARIO EXACTO.
   4. Solo el creador (es_creador: true) puede editar o eliminar un pendiente; el asignado solo puede marcarlo completado.
-- EN LEVANTAMIENTOS (POR ENCARGO):
-  1. Los admins y master pueden crear levantamientos para llenarlos ellos mismos O encargarlos a cualquier persona del Equipo usando responsable_id y responsable_nombre (ej: "Encárgale a Juan el levantamiento de Farmatodo en el centro" -> crear_levantamiento con responsable_id/responsable_nombre de Juan, cliente_empresa: "Farmatodo", ubicacion: "Centro").
-  2. Al crear o reasignar un levantamiento a otra persona del Equipo, el sistema le enviará automáticamente Push y WhatsApp con los datos del sitio para que lo llene en campo.
-  3. Usa "editar_levantamiento" para reasignar responsable o actualizar medidas, ubicación, contacto, materiales o notas de un levantamiento existente.
+- EN LEVANTAMIENTOS (POR ENCARGO — FECHA LÍMITE OBLIGATORIA):
+  1. Si el usuario encarga un levantamiento a otra persona del Equipo (responsable diferente al usuario actual) y NO especificó para cuándo debe estar listo, NO llames a "crear_levantamiento" ni a "lead_a_levantamiento" todavía: devuelve "tools": [] y pregúntale brevemente "¿Para cuándo debe estar listo el levantamiento de [Empresa] para [Nombre]?". Cuando el usuario responda la fecha en el siguiente mensaje, recupera todos los datos del turno anterior y ejecuta la herramienta con "fecha_limite" del CALENDARIO EXACTO.
+  2. Si el usuario SÍ indicó la fecha límite (o el levantamiento es para sí mismo), ejecuta inmediatamente "crear_levantamiento" con responsable_id, responsable_nombre y fecha_limite.
+  3. Al crear o reasignar un levantamiento a otra persona del Equipo, el sistema le enviará automáticamente Push y WhatsApp con los datos del sitio y su fecha límite para que lo llene en campo.
+  4. Usa "editar_levantamiento" para reasignar responsable, cambiar fecha_limite o actualizar medidas, ubicación, contacto, materiales o notas de un levantamiento existente.
 
 ${toolsSection}
 
@@ -879,7 +936,7 @@ async function callModelCascade({ systemInstruction, history, userMessage }) {
   throw lastError || new Error('Todos los modelos de Dinamo fallaron.');
 }
 
-async function executeTool(tool, user, snapshot) {
+async function executeTool(tool, user, snapshot, context = {}) {
   const name = tool?.name;
   const args = tool?.args || {};
   const isMasterUser = String(user?.rol || '').toLowerCase() === 'master';
@@ -1365,40 +1422,65 @@ async function executeTool(tool, user, snapshot) {
 
     const assignedId = respProfile?.id || user.id;
     const assignedName = respProfile?.nombre || user.nombre || user.email;
+    const isDelegated = Boolean(assignedId && assignedId !== user.id);
+    const fechaLimiteIso = parseCaracasDeadline(args.fecha_limite, args.dias_limite ?? null);
 
-    const { data: created, error } = await supabase
+    // Regla obligatoria: un levantamiento encargado a otro usuario requiere fecha límite
+    if (isDelegated && !fechaLimiteIso) {
+      return {
+        reply: `Entendido, le encargaré el levantamiento de **${empresa}** a **${assignedName}**. ¿Para cuándo debe estar listo?`,
+        mutated: false
+      };
+    }
+
+    const insertRow = {
+      cliente_empresa: empresa,
+      tipo_trabajo: args.tipo_trabajo ? String(args.tipo_trabajo).trim() : null,
+      medidas: args.medidas ? String(args.medidas).trim() : null,
+      ubicacion: args.ubicacion ? String(args.ubicacion).trim() : null,
+      cliente_nombre: args.cliente_nombre ? String(args.cliente_nombre).trim() : null,
+      cliente_telefono: args.cliente_telefono ? String(args.cliente_telefono).trim() : null,
+      materiales_sugeridos: args.materiales_sugeridos ? String(args.materiales_sugeridos).trim() : null,
+      notas: args.notas ? String(args.notas).trim() : null,
+      responsable_id: assignedId,
+      responsable_nombre: assignedName,
+      fecha_limite: fechaLimiteIso,
+      creado_por: user.id,
+      fotos: [],
+      estado: 'pendiente'
+    };
+
+    let { data: created, error } = await supabase
       .from('levantamientos')
-      .insert([
-        {
-          cliente_empresa: empresa,
-          tipo_trabajo: args.tipo_trabajo ? String(args.tipo_trabajo).trim() : null,
-          medidas: args.medidas ? String(args.medidas).trim() : null,
-          ubicacion: args.ubicacion ? String(args.ubicacion).trim() : null,
-          cliente_nombre: args.cliente_nombre ? String(args.cliente_nombre).trim() : null,
-          cliente_telefono: args.cliente_telefono ? String(args.cliente_telefono).trim() : null,
-          materiales_sugeridos: args.materiales_sugeridos ? String(args.materiales_sugeridos).trim() : null,
-          notas: args.notas ? String(args.notas).trim() : null,
-          responsable_id: assignedId,
-          responsable_nombre: assignedName,
-          creado_por: user.id,
-          fotos: [],
-          estado: 'pendiente'
-        }
-      ])
+      .insert([insertRow])
       .select('id, cliente_empresa, tipo_trabajo, medidas, responsable_id, responsable_nombre')
       .single();
+
+    if (isMissingFechaLimiteColError(error)) {
+      const fallbackRow = stripFechaLimiteWithNoteFallback(insertRow);
+      const retry = await supabase
+        .from('levantamientos')
+        .insert([fallbackRow])
+        .select('id, cliente_empresa, tipo_trabajo, medidas, responsable_id, responsable_nombre')
+        .single();
+      created = retry.data;
+      error = retry.error;
+    }
 
     if (error) throw error;
     await writeAudit(user, 'Creó Hoja de Levantamiento (Dinamo)', {
       levantamiento_id: created.id,
       cliente: created.cliente_empresa,
-      responsable: created.responsable_nombre
+      responsable: created.responsable_nombre,
+      fecha_limite: fechaLimiteIso
     });
 
-    const isDelegated = assignedId && assignedId !== user.id;
-    const delegatedMsg = isDelegated
-      ? ` y se lo encargué a **${assignedName}** (le llegará notificación y WhatsApp)`
+    const limiteTxt = fechaLimiteIso
+      ? ` con límite ${new Date(fechaLimiteIso).toLocaleDateString('es-VE', { day: '2-digit', month: 'short', timeZone: 'America/Caracas' })}`
       : '';
+    const delegatedMsg = isDelegated
+      ? ` y se lo encargué a **${assignedName}**${limiteTxt} (le llegará notificación y WhatsApp)`
+      : limiteTxt;
 
     return {
       reply: `Listo, creé el levantamiento de **${created.cliente_empresa}**${delegatedMsg}${created.medidas ? ` · medidas: ${created.medidas}` : ''}.`,
@@ -1442,6 +1524,9 @@ async function executeTool(tool, user, snapshot) {
     if (args.notas !== undefined && args.notas !== null) {
       updates.notas = String(args.notas).trim();
     }
+    if (args.fecha_limite !== undefined && args.fecha_limite !== null) {
+      updates.fecha_limite = args.fecha_limite === 'null' ? null : parseCaracasDeadline(args.fecha_limite, null);
+    }
 
     let newAssigneeName = null;
     if (args.responsable_id || args.responsable_nombre) {
@@ -1467,12 +1552,24 @@ async function executeTool(tool, user, snapshot) {
       ...(newAssigneeName ? { responsable: newAssigneeName } : {})
     });
 
-    const { data: updated, error } = await supabase
+    let { data: updated, error } = await supabase
       .from('levantamientos')
       .update(updates)
       .eq('id', match.id)
       .select('id, cliente_empresa, responsable_nombre, medidas')
       .single();
+
+    if (isMissingFechaLimiteColError(error)) {
+      const fallbackUpd = stripFechaLimiteWithNoteFallback(updates);
+      const retry = await supabase
+        .from('levantamientos')
+        .update(fallbackUpd)
+        .eq('id', match.id)
+        .select('id, cliente_empresa, responsable_nombre, medidas')
+        .single();
+      updated = retry.data;
+      error = retry.error;
+    }
 
     if (error || !updated) throw error || new Error('No se pudo actualizar el levantamiento.');
 
@@ -1712,25 +1809,46 @@ async function executeTool(tool, user, snapshot) {
 
     const assignedId = respProfile?.id || user.id;
     const assignedName = respProfile?.nombre || user.nombre || '';
+    const isDelegated = Boolean(assignedId && assignedId !== user.id);
+    const fechaLimiteIso = parseCaracasDeadline(args.fecha_limite, args.dias_limite ?? null);
 
-    const { data: created, error } = await supabase
+    if (isDelegated && !fechaLimiteIso) {
+      return {
+        reply: `Entendido, le encargaré el levantamiento de **${lead.cliente_empresa || lead.titulo}** a **${assignedName}**. ¿Para cuándo debe estar listo?`,
+        mutated: false
+      };
+    }
+
+    const insertRow = {
+      cliente_empresa: lead.cliente_empresa || 'Particular',
+      cliente_nombre: lead.cliente_nombre || '',
+      cliente_telefono: lead.cliente_telefono || '',
+      tipo_trabajo: lead.titulo || '',
+      notas: lead.notas || '',
+      estado: 'pendiente',
+      creado_por: user.id,
+      responsable_id: assignedId,
+      responsable_nombre: assignedName,
+      fecha_limite: fechaLimiteIso,
+      fotos: []
+    };
+
+    let { data: created, error } = await supabase
       .from('levantamientos')
-      .insert([
-        {
-          cliente_empresa: lead.cliente_empresa || 'Particular',
-          cliente_nombre: lead.cliente_nombre || '',
-          cliente_telefono: lead.cliente_telefono || '',
-          tipo_trabajo: lead.titulo || '',
-          notas: lead.notas || '',
-          estado: 'pendiente',
-          creado_por: user.id,
-          responsable_id: assignedId,
-          responsable_nombre: assignedName,
-          fotos: []
-        }
-      ])
+      .insert([insertRow])
       .select('id, cliente_empresa')
       .single();
+
+    if (isMissingFechaLimiteColError(error)) {
+      const fallbackRow = stripFechaLimiteWithNoteFallback(insertRow);
+      const retry = await supabase
+        .from('levantamientos')
+        .insert([fallbackRow])
+        .select('id, cliente_empresa')
+        .single();
+      created = retry.data;
+      error = retry.error;
+    }
 
     if (error) throw error;
     await supabase
@@ -1741,12 +1859,15 @@ async function executeTool(tool, user, snapshot) {
     await writeAudit(user, 'Creó Levantamiento desde Lead (Dinamo)', {
       lead_id: lead.id,
       levantamiento_id: created.id,
-      responsable: assignedName
+      responsable: assignedName,
+      fecha_limite: fechaLimiteIso
     });
 
-    const isDelegated = assignedId && assignedId !== user.id;
+    const limiteTxt = fechaLimiteIso
+      ? ` con límite ${new Date(fechaLimiteIso).toLocaleDateString('es-VE', { day: '2-digit', month: 'short', timeZone: 'America/Caracas' })}`
+      : '';
     return {
-      reply: `Listo, creé el levantamiento para **${created.cliente_empresa}** desde el lead${isDelegated ? ` y se lo encargué a **${assignedName}**` : ''}.`,
+      reply: `Listo, creé el levantamiento para **${created.cliente_empresa}** desde el lead${isDelegated ? ` y se lo encargué a **${assignedName}**${limiteTxt}` : limiteTxt}.`,
       mutated: true
     };
   }
@@ -1872,6 +1993,16 @@ async function executeTool(tool, user, snapshot) {
           .join(' · ')
       : '';
 
+    const modelDesc = String(args.descripcion || '').trim();
+    const rawVoice = String(context?.voiceTranscript || '').trim();
+    // Si vino por dictado de voz, preservar siempre la transcripción completa para no perder detalles de audios largos
+    let finalDesc = modelDesc;
+    if (rawVoice) {
+      if (!modelDesc || modelDesc.length < Math.floor(rawVoice.length * 0.75)) {
+        finalDesc = rawVoice;
+      }
+    }
+
     const { data: created, error } = await supabase
       .from('pendientes')
       .insert([
@@ -1881,7 +2012,7 @@ async function executeTool(tool, user, snapshot) {
           responsable_nombre: respProfile ? respProfile.nombre || respProfile.email || '' : user.nombre || '',
           creado_por_nombre: user.nombre || '',
           titulo,
-          descripcion: String(args.descripcion || '').trim(),
+          descripcion: finalDesc,
           fecha_limite: fechaLimiteIso,
           levantamiento_id: levTarget ? String(levTarget.id) : null,
           levantamiento_label: levLabel,
@@ -1907,7 +2038,8 @@ async function executeTool(tool, user, snapshot) {
     const levTxt = created.levantamiento_label ? ` vinculado a **${created.levantamiento_label}**` : '';
     return {
       reply: `Listo, anoté el pendiente: **${created.titulo}**${respTxt}${levTxt}${limiteTxt}.`,
-      mutated: true
+      mutated: true,
+      createdPendienteId: created.id
     };
   }
 
@@ -2075,7 +2207,7 @@ function normalizeToolCall(rawTool) {
   return null;
 }
 
-export async function processDinamoMessage({ user, message, reset = false }) {
+export async function processDinamoMessage({ user, message, reset = false, voiceTranscript = null }) {
   console.log(`[DINAMO] Nueva orden de ${user.nombre || user.email}: "${message}"`);
   if (reset) sessions.delete(user.id);
 
@@ -2101,14 +2233,16 @@ export async function processDinamoMessage({ user, message, reset = false }) {
 
   let finalReply = parsed?.reply || '';
   let mutated = false;
+  const createdPendienteIds = [];
 
   if (toolList.length > 0) {
     const results = [];
     for (const t of toolList) {
       try {
-        const res = await executeTool(t, user, snapshot);
+        const res = await executeTool(t, user, snapshot, { voiceTranscript });
         results.push(res);
         if (res.mutated) mutated = true;
+        if (res.createdPendienteId) createdPendienteIds.push(res.createdPendienteId);
       } catch (err) {
         console.error(`[DINAMO] Error en tool "${t.name}":`, err.message);
         results.push({
@@ -2140,5 +2274,5 @@ export async function processDinamoMessage({ user, message, reset = false }) {
 
   sessions.set(user.id, { history: nextHistory, updatedAt: Date.now() });
 
-  return { reply: finalReply, model, mutated };
+  return { reply: finalReply, model, mutated, createdPendienteIds };
 }

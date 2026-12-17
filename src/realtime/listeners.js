@@ -1355,6 +1355,7 @@ async function handlePropuestaMensajeInsert(payload) {
 
 function buildLevantamientoDetailsText(rec = {}) {
   const parts = [];
+  if (rec.fecha_limite) parts.push(`⏰ *Fecha límite:* ${formatShortDateVE(rec.fecha_limite)}`);
   if (rec.tipo_trabajo) parts.push(`🛠️ *Trabajo:* ${rec.tipo_trabajo}`);
   if (rec.ubicacion) parts.push(`📍 *Ubicación:* ${rec.ubicacion}`);
   if (rec.cliente_nombre) parts.push(`👤 *Contacto:* ${rec.cliente_nombre}`);
@@ -1415,12 +1416,13 @@ async function handleLevantamientoChange(payload) {
       ]);
       const creatorName = creatorProfiles[0]?.nombre || '';
       const assignedByTxt = creatorName ? `\n👑 *Encargado por:* ${creatorName}` : '';
+      const limPush = newRec.fecha_limite ? ` · Límite: ${formatShortDateVE(newRec.fecha_limite)}` : '';
 
       await notifyProfiles({
         profiles: respProfiles,
         excludeUserId: newRec.creado_por || null,
         pushTitle: '📋 Nuevo Levantamiento Asignado',
-        pushBody: `Te encargaron el levantamiento de "${newRec.cliente_empresa}"${newRec.ubicacion ? ` · ${newRec.ubicacion}` : ''}.`,
+        pushBody: `Te encargaron el levantamiento de "${newRec.cliente_empresa}"${newRec.ubicacion ? ` · ${newRec.ubicacion}` : ''}${limPush}.`,
         waText: `📋 *Nuevo Levantamiento Asignado*\n*Cliente:* ${newRec.cliente_empresa}${detailsTxt}${assignedByTxt}\n\n${assignFooter}`,
         data: { type: 'levantamiento', id: newRec.id }
       });
@@ -1461,11 +1463,12 @@ async function handleLevantamientoChange(payload) {
         ? '_Consulta los detalles en la sección Levantamientos de la app._'
         : '_Entra a Levantamientos en la app para llenar medidas, fotos y notas._';
 
+      const limPush = newRec.fecha_limite ? ` · Límite: ${formatShortDateVE(newRec.fecha_limite)}` : '';
       await notifyProfiles({
         profiles: respProfiles,
         excludeUserId: actorId,
         pushTitle: '📋 Levantamiento Asignado',
-        pushBody: `Te encargaron el levantamiento de "${newRec.cliente_empresa}"${newRec.ubicacion ? ` · ${newRec.ubicacion}` : ''}.`,
+        pushBody: `Te encargaron el levantamiento de "${newRec.cliente_empresa}"${newRec.ubicacion ? ` · ${newRec.ubicacion}` : ''}${limPush}.`,
         waText: `📋 *Levantamiento Asignado*\n*Cliente:* ${newRec.cliente_empresa}${detailsTxt}\n\n${assignFooter}`,
         data: { type: 'levantamiento', id: newRec.id }
       });
@@ -1558,10 +1561,11 @@ async function notifyPendienteAssigned(rec) {
     '📌 *Nuevo Pendiente Asignado*',
     `*Tarea:* ${rec.titulo}`
   ];
-  if (rec.descripcion) waLines.push(`*Nota:* ${rec.descripcion}`);
+  if (rec.descripcion) waLines.push(`*Detalle:* ${String(rec.descripcion).slice(0, 1200)}`);
   if (limiteTxt) waLines.push(`*Fecha límite:* ${limiteTxt}`);
   if (rec.levantamiento_label) waLines.push(`*Levantamiento:* ${rec.levantamiento_label}`);
   if (asignador) waLines.push(`*Asignado por:* ${asignador}`);
+  waLines.push('\n_Revisa la sección Pendientes en la app para ver detalles o escuchar audio si aplica._');
 
   const pushParts = [
     asignador ? `${asignador} te asignó: ${rec.titulo}` : rec.titulo,
