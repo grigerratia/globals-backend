@@ -216,10 +216,11 @@ router.post(
 
       const { text, model } = await generateWithCascade({
         systemInstruction: `Eres el Director de Operaciones y Estrategia Comercial de Global's (publicidad exterior e interior).
-Recibes métricas reales del período seleccionado: conversión de leads, tasa y tiempo de aprobación de diseño, velocidad y puntualidad de entrega, cobranza (trabajos pagados vs por cobrar), cuellos de botella en vivo y promedio mensual de 6 meses.
-NO repitas los números tal cual ni hagas resúmenes de relleno. Interpreta qué está frenando el crecimiento o la caja y sé directo (máximo 180 palabras). Estructura tu respuesta en 3 bloques cortos:
-1. **Diagnóstico del período** (dónde se pierde conversión, tiempo o dinero).
-2. **Cuello de botella crítico hoy** (qué destrabar primero en ventas, diseño, compras o cobranza).
+Recibes métricas reales del período seleccionado sobre los módulos activos: atención de leads, levantamientos técnicos, ritmo y aprobación de diseños (y rendimiento por diseñador), cumplimiento de pendientes, compras generales, cuellos de botella en vivo y evolución mensual de 6 meses.
+NUNCA menciones trabajos, proyectos, producción, instalación ni cobranza.
+NO repitas los números tal cual ni hagas resúmenes de relleno. Interpreta qué está frenando la operación o las ventas y sé directo (máximo 180 palabras). Estructura tu respuesta en 3 bloques cortos:
+1. **Diagnóstico del período** (dónde se pierde atención de leads, ritmo de levantamientos, aprobación de diseños o cumplimiento de pendientes).
+2. **Cuello de botella crítico hoy** (qué destrabar primero entre leads, campo/levantamientos, diseño, pendientes o compras).
 3. **3 decisiones concretas esta semana** (accionables y medibles).`,
         prompt: String(summaryPrompt),
         maxTokens: 700
@@ -304,46 +305,52 @@ router.post('/tts', requireAuth, async (req, res) => {
     const cfg = await getSystemConfig();
     const ttsModel = cfg.gemini_tts_model || 'gemini-3.8-flash-lite-tts';
     const ttsVoice = cfg.gemini_tts_voice || 'Puck';
-    const reqBody = {
-      contents: [{ parts: [{ text: String(input) }] }],
+    const cleanInput = String(input).replace(/\s+/g, ' ').trim();
+    const directedText = `Lee en español latinoamericano neutro con voz constante y natural, sin cambiar nunca al inglés:\n${cleanInput}`;
+    const buildReqBody = (includeLangCode) => ({
+      contents: [{ parts: [{ text: directedText }] }],
       generationConfig: {
         temperature: 0.1,
         responseModalities: ['AUDIO'],
         speechConfig: {
+          ...(includeLangCode ? { languageCode: 'es-419' } : {}),
           voiceConfig: {
             prebuiltVoiceConfig: { voiceName: ttsVoice }
           }
         }
       }
-    };
+    });
 
     let lastStatus = 500;
     for (const apiKey of env.geminiKeys) {
-      try {
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/${ttsModel}:generateContent?key=${apiKey}`;
-        const response = await fetch(url, {
-          method: 'POST',
-          signal: AbortSignal.timeout(9000),
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(reqBody)
-        });
+      for (const includeLangCode of [true, false]) {
+        try {
+          const url = `https://generativelanguage.googleapis.com/v1beta/models/${ttsModel}:generateContent?key=${apiKey}`;
+          const response = await fetch(url, {
+            method: 'POST',
+            signal: AbortSignal.timeout(14000),
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(buildReqBody(includeLangCode))
+          });
 
-        if (!response.ok) {
-          lastStatus = response.status;
-          if (response.status === 503) break;
-          continue;
+          if (!response.ok) {
+            lastStatus = response.status;
+            if (response.status === 400 && includeLangCode) continue;
+            if (response.status === 503) return res.status(503).json({ error: 'No se pudo generar audio TTS.' });
+            break;
+          }
+
+          const data = await response.json();
+          const inlineData = data.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+          if (!inlineData?.data) break;
+
+          const audioBuffer = Buffer.from(inlineData.data, 'base64');
+          res.setHeader('Content-Type', inlineData.mimeType || 'audio/wav');
+          res.setHeader('Content-Length', audioBuffer.length);
+          return res.status(200).send(audioBuffer);
+        } catch {
+          break;
         }
-
-        const data = await response.json();
-        const inlineData = data.candidates?.[0]?.content?.parts?.[0]?.inlineData;
-        if (!inlineData?.data) continue;
-
-        const audioBuffer = Buffer.from(inlineData.data, 'base64');
-        res.setHeader('Content-Type', inlineData.mimeType || 'audio/wav');
-        res.setHeader('Content-Length', audioBuffer.length);
-        return res.status(200).send(audioBuffer);
-      } catch {
-        continue;
       }
     }
 

@@ -1112,7 +1112,13 @@ async function executeTool(tool, user, snapshot, context = {}) {
       motivo: args.motivo || null
     });
 
-    return { reply: `Listo, moví **${pry.titulo}** a **${destMatch}**.`, mutated: true };
+    return {
+      reply: `Listo, moví **${pry.titulo}** a **${destMatch}**.`,
+      mutated: true,
+      batchKey: 'mover_proyecto',
+      batchItem: pry.titulo,
+      batchMeta: destMatch
+    };
   }
 
   if (name === 'crear_proyecto') {
@@ -1155,7 +1161,12 @@ async function executeTool(tool, user, snapshot, context = {}) {
       estado: created.estado
     });
 
-    return { reply: `Listo, creé **${created.titulo}** en **${created.estado}**.`, mutated: true };
+    return {
+      reply: `Listo, creé **${created.titulo}** en **${created.estado}**.`,
+      mutated: true,
+      batchKey: 'crear_proyecto',
+      batchItem: created.titulo
+    };
   }
 
   if (name === 'editar_proyecto') {
@@ -1198,7 +1209,12 @@ async function executeTool(tool, user, snapshot, context = {}) {
     if (error || !updated) throw error || new Error('No se pudo actualizar el trabajo.');
     await writeAudit(user, 'Editó proyecto (Dinamo)', { proyecto_id: updated.id, ...updates });
 
-    return { reply: `Listo, actualicé **${updated.titulo}**.`, mutated: true };
+    return {
+      reply: `Listo, actualicé **${updated.titulo}**.`,
+      mutated: true,
+      batchKey: 'editar_proyecto',
+      batchItem: updated.titulo
+    };
   }
 
   if (name === 'agregar_comentario') {
@@ -1268,7 +1284,13 @@ async function executeTool(tool, user, snapshot, context = {}) {
 
     if (error) throw error;
     await writeAudit(user, 'Agregó material (Dinamo)', { proyecto_id: pry.id, material: matNombre });
-    return { reply: `Agregué **${matNombre}** a **${pry.titulo}**.`, mutated: true };
+    return {
+      reply: `Agregué **${matNombre}** a **${pry.titulo}**.`,
+      mutated: true,
+      batchKey: 'agregar_material',
+      batchItem: matNombre,
+      batchMeta: pry.titulo
+    };
   }
 
   if (name === 'marcar_material_comprado') {
@@ -1307,7 +1329,10 @@ async function executeTool(tool, user, snapshot, context = {}) {
     if (error) throw error;
     return {
       reply: `Marqué **${mats[idx].nombre}** como ${comprado ? 'comprado' : 'pendiente'} en **${pry.titulo}**.`,
-      mutated: true
+      mutated: true,
+      batchKey: comprado ? 'marcar_material_comprado' : 'desmarcar_material_comprado',
+      batchItem: mats[idx].nombre,
+      batchMeta: pry.titulo
     };
   }
 
@@ -1321,7 +1346,12 @@ async function executeTool(tool, user, snapshot, context = {}) {
     if (error) throw error;
 
     await writeAudit(user, 'Agregó compra general de Global\'s (Dinamo)', { item: nombre });
-    return { reply: `Agregué **${nombre}** a la lista de compras de Global's.`, mutated: true };
+    return {
+      reply: `Agregué **${nombre}** a la lista de compras de Global's.`,
+      mutated: true,
+      batchKey: 'agregar_compra_general',
+      batchItem: nombre
+    };
   }
 
   if (name === 'marcar_compra_general_comprada') {
@@ -1335,7 +1365,12 @@ async function executeTool(tool, user, snapshot, context = {}) {
     if (error) throw error;
 
     await writeAudit(user, 'Marcó compra general como comprada (Dinamo)', { item: target.nombre });
-    return { reply: `Listo, marqué **${target.nombre}** como comprado.`, mutated: true };
+    return {
+      reply: `Listo, marqué **${target.nombre}** como comprado.`,
+      mutated: true,
+      batchKey: 'marcar_compra_general_comprada',
+      batchItem: target.nombre
+    };
   }
 
   if (name === 'eliminar_compra_general') {
@@ -1349,7 +1384,12 @@ async function executeTool(tool, user, snapshot, context = {}) {
     if (error) throw error;
 
     await writeAudit(user, 'Eliminó compra general de Global\'s (Dinamo)', { item: target.nombre });
-    return { reply: `Listo, eliminé **${target.nombre}** de la lista de compras.`, mutated: true };
+    return {
+      reply: `Listo, eliminé **${target.nombre}** de la lista de compras.`,
+      mutated: true,
+      batchKey: 'eliminar_compra_general',
+      batchItem: target.nombre
+    };
   }
 
   if (name === 'actualizar_hito') {
@@ -1396,7 +1436,12 @@ async function executeTool(tool, user, snapshot, context = {}) {
       campo,
       valor: valorFinal
     });
-    return { reply: `Actualicé **${campo.replace(/_/g, ' ')}** en **${pry.titulo}**.`, mutated: true };
+    return {
+      reply: `Actualicé **${campo.replace(/_/g, ' ')}** en **${pry.titulo}**.`,
+      mutated: true,
+      batchKey: 'actualizar_hito',
+      batchItem: pry.titulo
+    };
   }
 
   if (name === 'crear_propuesta') {
@@ -1711,7 +1756,12 @@ async function executeTool(tool, user, snapshot, context = {}) {
     const { error } = await supabase.from('propuestas_diseno').delete().eq('id', prop.id);
     if (error) throw error;
 
-    return { reply: `Listo, eliminé la propuesta **${prop.titulo}** (${prop.cliente_empresa}).`, mutated: true };
+    return {
+      reply: `Listo, eliminé la propuesta **${prop.titulo}** (${prop.cliente_empresa}).`,
+      mutated: true,
+      batchKey: 'eliminar_propuesta',
+      batchItem: `${prop.titulo} (${prop.cliente_empresa})`
+    };
   }
 
   if (name === 'crear_levantamiento') {
@@ -1995,7 +2045,12 @@ async function executeTool(tool, user, snapshot, context = {}) {
       // opcional
     }
 
-    return { reply: `Listo, eliminé el levantamiento de **${lev.cliente_empresa}**.`, mutated: true };
+    return {
+      reply: `Listo, eliminé el levantamiento de **${lev.cliente_empresa}**.`,
+      mutated: true,
+      batchKey: 'eliminar_levantamiento',
+      batchItem: lev.cliente_empresa
+    };
   }
 
   if (name === 'levantamiento_a_propuesta') {
@@ -2183,7 +2238,12 @@ async function executeTool(tool, user, snapshot, context = {}) {
 
     if (error) throw error;
     await writeAudit(user, 'Registró Lead (Dinamo)', { lead_id: created.id, empresa: created.cliente_empresa });
-    return { reply: `Listo, registré el lead **${created.titulo}** (${created.cliente_empresa}).`, mutated: true };
+    return {
+      reply: `Listo, registré el lead **${created.titulo}** (${created.cliente_empresa}).`,
+      mutated: true,
+      batchKey: 'crear_lead',
+      batchItem: created.titulo
+    };
   }
 
   if (name === 'actualizar_lead') {
@@ -2212,7 +2272,9 @@ async function executeTool(tool, user, snapshot, context = {}) {
     if (error) throw error;
     return {
       reply: `Actualicé el lead **${updates.titulo || target.titulo}**${updates.estado ? ` (${updates.estado})` : ''}.`,
-      mutated: true
+      mutated: true,
+      batchKey: updates.estado === 'contactado' ? 'contactar_lead' : 'actualizar_lead',
+      batchItem: updates.titulo || target.titulo
     };
   }
 
@@ -2227,7 +2289,12 @@ async function executeTool(tool, user, snapshot, context = {}) {
     const { error } = await supabase.from('leads').delete().eq('id', target.id);
     if (error) throw error;
 
-    return { reply: `Listo, eliminé el lead **${target.titulo}**.`, mutated: true };
+    return {
+      reply: `Listo, eliminé el lead **${target.titulo}**.`,
+      mutated: true,
+      batchKey: 'eliminar_lead',
+      batchItem: target.titulo
+    };
   }
 
   if (name === 'lead_a_pendiente') {
@@ -2572,7 +2639,9 @@ async function executeTool(tool, user, snapshot, context = {}) {
     return {
       reply: `Listo, anoté el pendiente: **${created.titulo}**${respTxt}${levTxt}${limiteTxt}.`,
       mutated: true,
-      createdPendienteId: created.id
+      createdPendienteId: created.id,
+      batchKey: 'crear_pendiente',
+      batchItem: created.titulo
     };
   }
 
@@ -2600,7 +2669,9 @@ async function executeTool(tool, user, snapshot, context = {}) {
       reply: done
         ? `Listo, marqué como completado: **${target.titulo}**.`
         : `Listo, reabrí el pendiente: **${target.titulo}**.`,
-      mutated: true
+      mutated: true,
+      batchKey: done ? 'completar_pendiente' : 'reabrir_pendiente',
+      batchItem: target.titulo
     };
   }
 
@@ -2685,7 +2756,9 @@ async function executeTool(tool, user, snapshot, context = {}) {
     });
     return {
       reply: `Listo, actualicé el pendiente **${updates.titulo || target.titulo}**.`,
-      mutated: true
+      mutated: true,
+      batchKey: 'editar_pendiente',
+      batchItem: updates.titulo || target.titulo
     };
   }
 
@@ -2718,11 +2791,107 @@ async function executeTool(tool, user, snapshot, context = {}) {
     });
     return {
       reply: `Listo, eliminé el pendiente: **${target.titulo}**.`,
-      mutated: true
+      mutated: true,
+      batchKey: 'eliminar_pendiente',
+      batchItem: target.titulo
     };
   }
 
   return { reply: 'No reconocí esa acción.', mutated: false, unknownTool: true };
+}
+
+function formatSpanishList(items = []) {
+  const formatted = items.map((item) => `**${item}**`);
+  if (formatted.length === 0) return '';
+  if (formatted.length === 1) return formatted[0];
+  if (formatted.length === 2) return `${formatted[0]} y ${formatted[1]}`;
+  return `${formatted.slice(0, -1).join(', ')} y ${formatted[formatted.length - 1]}`;
+}
+
+function formatBatchGroupReply(batchKey, entries) {
+  const n = entries.length;
+  const list = formatSpanishList(entries.map((e) => e.batchItem));
+  const metas = entries.map((e) => e.batchMeta).filter(Boolean);
+  const sameMeta = metas.length === n && new Set(metas).size === 1 ? metas[0] : null;
+
+  switch (batchKey) {
+    case 'eliminar_pendiente':
+      return `Listo, eliminé los ${n} pendientes mencionados: ${list}.`;
+    case 'completar_pendiente':
+      return `Listo, marqué como completados los ${n} pendientes: ${list}.`;
+    case 'reabrir_pendiente':
+      return `Listo, reabrí los ${n} pendientes: ${list}.`;
+    case 'crear_pendiente':
+      return `Listo, anoté los ${n} pendientes: ${list}.`;
+    case 'editar_pendiente':
+      return `Listo, actualicé los ${n} pendientes: ${list}.`;
+    case 'eliminar_propuesta':
+      return `Listo, eliminé las ${n} propuestas mencionadas: ${list}.`;
+    case 'eliminar_levantamiento':
+      return `Listo, eliminé los ${n} levantamientos mencionados: ${list}.`;
+    case 'eliminar_lead':
+      return `Listo, eliminé los ${n} leads mencionados: ${list}.`;
+    case 'contactar_lead':
+      return `Listo, marqué como contactados los ${n} leads: ${list}.`;
+    case 'actualizar_lead':
+      return `Listo, actualicé los ${n} leads: ${list}.`;
+    case 'crear_lead':
+      return `Listo, registré los ${n} leads: ${list}.`;
+    case 'agregar_compra_general':
+      return `Listo, agregué ${n} ítems a compras de Global's: ${list}.`;
+    case 'marcar_compra_general_comprada':
+      return `Listo, marqué como comprados ${n} ítems: ${list}.`;
+    case 'eliminar_compra_general':
+      return `Listo, eliminé ${n} ítems de compras: ${list}.`;
+    case 'mover_proyecto':
+      if (sameMeta) return `Listo, moví los ${n} trabajos a **${sameMeta}**: ${list}.`;
+      return `Listo, moví ${n} trabajos: ${formatSpanishList(
+        entries.map((e) => (e.batchMeta ? `${e.batchItem} (${e.batchMeta})` : e.batchItem))
+      )}.`;
+    case 'crear_proyecto':
+      return `Listo, creé los ${n} trabajos: ${list}.`;
+    case 'editar_proyecto':
+      return `Listo, actualicé los ${n} trabajos: ${list}.`;
+    case 'agregar_material':
+      return sameMeta
+        ? `Listo, agregué ${n} materiales a **${sameMeta}**: ${list}.`
+        : `Listo, agregué ${n} materiales: ${list}.`;
+    case 'marcar_material_comprado':
+      return `Listo, marqué como comprados ${n} materiales${sameMeta ? ` en **${sameMeta}**` : ''}: ${list}.`;
+    case 'desmarcar_material_comprado':
+      return `Listo, marqué como pendientes ${n} materiales${sameMeta ? ` en **${sameMeta}**` : ''}: ${list}.`;
+    case 'actualizar_hito':
+      return `Listo, actualicé los ${n} trabajos: ${list}.`;
+    default:
+      return entries.map((e) => e.reply).join(' ');
+  }
+}
+
+function formatConsolidatedToolReplies(results = []) {
+  const groups = new Map();
+  const segments = [];
+
+  for (const res of results) {
+    if (res?.mutated && res?.batchKey && res?.batchItem) {
+      if (!groups.has(res.batchKey)) {
+        const list = [];
+        groups.set(res.batchKey, list);
+        segments.push({ type: 'group', key: res.batchKey, list });
+      }
+      groups.get(res.batchKey).push(res);
+    } else if (res?.reply) {
+      segments.push({ type: 'single', reply: res.reply });
+    }
+  }
+
+  return segments
+    .map((seg) => {
+      if (seg.type === 'single') return seg.reply;
+      if (seg.list.length === 1) return seg.list[0].reply;
+      return formatBatchGroupReply(seg.key, seg.list);
+    })
+    .filter(Boolean)
+    .join(' ');
 }
 
 function normalizeToolCall(rawTool) {
@@ -2799,7 +2968,7 @@ export async function processDinamoMessage({ user, message, reset = false, voice
     } else if (allCreatedPropuestas && results.length === 1) {
       finalReply = `Listo, creé la propuesta ${results[0].reply}.`;
     } else {
-      finalReply = results.map((r) => r.reply).join(' ');
+      finalReply = formatConsolidatedToolReplies(results);
     }
   }
 
