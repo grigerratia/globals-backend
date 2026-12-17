@@ -31,7 +31,14 @@ export const DEFAULT_SYSTEM_CONFIG = {
   notificaciones_wa_activas: true,
   notificaciones_push_activas: true,
   ui_font_size_default: 16,
-  ui_font_sizes_by_user: {}
+  ui_font_sizes_by_user: {},
+  seasonal_theme: {
+    mode: 'navidad',
+    message: "¡Feliz Navidad, equipo Global's!",
+    effect: true,
+    custom_color: '#F29718',
+    custom_emoji: '✨'
+  }
 };
 
 let cachedConfig = null;
@@ -110,6 +117,22 @@ function sanitizeUserFontMap(raw) {
   return clean;
 }
 
+const VALID_SEASON_MODES = new Set(['none', 'navidad', 'ano_nuevo', 'personalizado']);
+
+function sanitizeSeasonalTheme(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ...DEFAULT_SYSTEM_CONFIG.seasonal_theme };
+  }
+  const modeRaw = String(raw.mode || 'none').trim().toLowerCase();
+  const mode = VALID_SEASON_MODES.has(modeRaw) ? modeRaw : 'none';
+  const message = String(raw.message ?? '').trim().slice(0, 120);
+  const effect = raw.effect === undefined ? true : Boolean(raw.effect);
+  const customColorRaw = String(raw.custom_color || '').trim();
+  const custom_color = /^#[0-9a-fA-F]{6}$/.test(customColorRaw) ? customColorRaw : '#F29718';
+  const custom_emoji = String(raw.custom_emoji ?? '').trim().slice(0, 8);
+  return { mode, message, effect, custom_color, custom_emoji };
+}
+
 export function mergeWithDefaults(raw = {}) {
   const src = raw && typeof raw === 'object' ? raw : {};
   const timeoutSec = Number(src.ai_timeout_seconds);
@@ -148,7 +171,8 @@ export function mergeWithDefaults(raw = {}) {
       src.ui_font_size_default,
       DEFAULT_SYSTEM_CONFIG.ui_font_size_default
     ),
-    ui_font_sizes_by_user: sanitizeUserFontMap(src.ui_font_sizes_by_user)
+    ui_font_sizes_by_user: sanitizeUserFontMap(src.ui_font_sizes_by_user),
+    seasonal_theme: sanitizeSeasonalTheme(src.seasonal_theme)
   };
 }
 

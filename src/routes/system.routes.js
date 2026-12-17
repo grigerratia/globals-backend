@@ -29,14 +29,28 @@ router.get('/api/ping', (_req, res) => {
   res.json({ status: 'ok', timestamp: new Date().toISOString() });
 });
 
+router.get('/api/seasonal-theme', async (_req, res) => {
+  try {
+    const cfg = await getSystemConfig();
+    return res.json({ seasonalTheme: cfg.seasonal_theme });
+  } catch {
+    return res.json({
+      seasonalTheme: { mode: 'none', message: '', effect: false, custom_color: '#F29718', custom_emoji: '' }
+    });
+  }
+});
+
 router.get('/api/ui-preferences', requireAuth, async (req, res) => {
   try {
     const cfg = await getSystemConfig();
     const userOverride = cfg.ui_font_sizes_by_user?.[req.user.id];
     const fontSizePx = userOverride || cfg.ui_font_size_default || 16;
-    return res.json({ fontSizePx });
+    return res.json({ fontSizePx, seasonalTheme: cfg.seasonal_theme });
   } catch {
-    return res.json({ fontSizePx: 16 });
+    return res.json({
+      fontSizePx: 16,
+      seasonalTheme: { mode: 'none', message: '', effect: false, custom_color: '#F29718', custom_emoji: '' }
+    });
   }
 });
 
