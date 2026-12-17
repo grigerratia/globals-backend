@@ -11,6 +11,7 @@ const recentUpdates = new Set();
 const recentActors = new Map();
 const retryTimers = new Map();
 const activeChannels = new Map();
+const realtimeStatus = new Map();
 const projectCache = new Map();
 const propuestaCache = new Map();
 const levantamientoCache = new Map();
@@ -40,13 +41,12 @@ function getCachedActor(entityType, entityId) {
   return entry.userId;
 }
 
-function handleAuditLogInsert(payload) {
-  const row = payload?.new;
-  if (!row?.usuario_id || !row?.detalles || typeof row.detalles !== 'object') return;
-  const d = row.detalles;
-  if (d.proyecto_id) recordActor('proyecto', d.proyecto_id, row.usuario_id);
-  if (d.propuesta_id) recordActor('propuesta', d.propuesta_id, row.usuario_id);
-  if (d.levantamiento_id) recordActor('levantamiento', d.levantamiento_id, row.usuario_id);
+export function getRealtimeHealth() {
+  const channels = {};
+  for (const [name, info] of realtimeStatus.entries()) {
+    channels[name] = info;
+  }
+  return channels;
 }
 
 async function resolveActorId({ explicitActorId = null, entityType = null, entityId = null } = {}) {
@@ -317,6 +317,21 @@ async function subscribeWithRetry(channelName, setupFn) {
   activeChannels.set(channelName, entry);
 
   try {
+    channel.on('system', {}, (payload) => {
+      if (entry.disposed) return;
+      const sysStatus = payload?.status || 'unknown';
+      const sysMsg = payload?.message || '';
+      realtimeStatus.set(channelName, {
+        status: sysStatus,
+        message: sysMsg,
+        updatedAt: new Date().toISOString()
+      });
+      if (sysStatus === 'error') {
+        console.error(`[REALTIME ERROR] "${channelName}" rechazado por Postgres Realtime: ${sysMsg}`);
+      } else if (sysStatus === 'ok') {
+        console.log(`[REALTIME] PostgreSQL activo en "${channelName}": ${sysMsg}`);
+      }
+    });
     setupFn(channel);
   } catch (err) {
     console.error(`[REALTIME] Error configurando "${channelName}":`, err?.message || err);
@@ -327,10 +342,15 @@ async function subscribeWithRetry(channelName, setupFn) {
     if (entry.disposed) return;
 
     if (status === 'SUBSCRIBED') {
-      console.log(`[REALTIME] Canal "${channelName}" activo.`);
+      console.log(`[REALTIME] Canal "${channelName}" conectado.`);
     } else if (status === 'CLOSED' || status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
       entry.disposed = true;
       activeChannels.delete(channelName);
+      realtimeStatus.set(channelName, {
+        status,
+        message: err?.message || '',
+        updatedAt: new Date().toISOString()
+      });
       console.error(`[REALTIME] Canal "${channelName}" falló (${status}):`, err?.message || '');
       supabase.removeChannel(channel).catch(() => {});
 
@@ -379,12 +399,13 @@ async function handleProjectInsert(payload) {
     const opsAssigned = assignedProfiles.filter((p) => opsSet.has(p.rol));
 
     if (directExecutors.length > 0) {
+      const faseLine = newRecord.estado && newRecord.estado !== 'Sin Asignar' ? `\n*Fase:* ${newRecord.estado}` : '';
       await notifyProfiles({
         profiles: directExecutors,
         excludeUserId: actorId,
         pushTitle: '📌 Nuevo Trabajo Asignado',
-        pushBody: `Te asignaron "${newRecord.titulo}"${cliente ? ` (${cliente})` : ''} en ${newRecord.estado || 'Trabajos'}.`,
-        waText: `📌 *Nuevo Trabajo Asignado*\n*Trabajo:* ${newRecord.titulo}${cliente ? `\n*Cliente:* ${cliente}` : ''}\n*Fase:* ${newRecord.estado || 'Inicial'}\n\n_Revisa los detalles en la app._`,
+        pushBody: `Te asignaron "${newRecord.titulo}"${cliente ? ` (${cliente})` : ''}.`,
+        waText: `📌 *Nuevo Trabajo Asignado*\n*Trabajo:* ${newRecord.titulo}${cliente ? `\n*Cliente:* ${cliente}` : ''}${faseLine}\n\n_Revisa los detalles en la app._`,
         data: { type: 'proyecto', id: newRecord.id }
       });
     }
@@ -465,16 +486,17 @@ async function handleProjectUpdate(payload) {
 
     for (const prof of addedProfiles) {
       const isLev = levIds.has(prof.id);
+      const faseLine = newRecord.estado && newRecord.estado !== 'Sin Asignar' ? `\nFase: ${newRecord.estado}` : '';
       await notifyProfiles({
         profiles: [prof],
         excludeUserId: actorId,
-        pushTitle: isLev ? '📋 Asignado a Levantamiento' : '📌 Nuevo Proyecto Asignado',
+        pushTitle: isLev ? '📋 Asignado a Levantamiento' : '📌 Nuevo Trabajo Asignado',
         pushBody: isLev
           ? `Fuiste asignado al levantamiento de "${newRecord.titulo}"${cliente ? ` (${cliente})` : ''}.`
-          : `Fuiste asignado al proyecto "${newRecord.titulo}"${cliente ? ` (${cliente})` : ''}.`,
+          : `Fuiste asignado al trabajo "${newRecord.titulo}"${cliente ? ` (${cliente})` : ''}.`,
         waText: isLev
-          ? `📋 *Asignado a Levantamiento*\nProyecto: *${newRecord.titulo}*${cliente ? `\nCliente: ${cliente}` : ''}\nFase: ${newRecord.estado}`
-          : `📌 *Nuevo Proyecto Asignado*\nHas sido asignado al proyecto: *${newRecord.titulo}*${cliente ? `\nCliente: ${cliente}` : ''}\nFase: ${newRecord.estado}`,
+          ? `📋 *Asignado a Levantamiento*\nTrabajo: *${newRecord.titulo}*${cliente ? `\nCliente: ${cliente}` : ''}${faseLine}`
+          : `📌 *Nuevo Trabajo Asignado*\nHas sido asignado al trabajo: *${newRecord.titulo}*${cliente ? `\nCliente: ${cliente}` : ''}${faseLine}`,
         data: { type: 'proyecto', id: newRecord.id }
       });
     }
@@ -1582,10 +1604,11 @@ export function startRealtimeListeners() {
   warmCaches();
   startDesignerGoalsScheduler();
 
-  // Un solo canal multiplexado para reducir conexiones simultáneas en Supabase Realtime (antes eran 7)
+  // Canal multiplexado EXCLUSIVAMENTE con tablas habilitadas en supabase_realtime.
+  // IMPORTANTE: nunca agregar tablas sin publicación Realtime (como audit_logs),
+  // porque Postgres Realtime rechaza toda la suscripción del canal.
   subscribeWithRetry('backend-realtime-hub', (ch) => {
-    ch.on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'audit_logs' }, handleAuditLogInsert)
-      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'proyectos' }, handleProjectInsert)
+    ch.on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'proyectos' }, handleProjectInsert)
       .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'proyectos' }, handleProjectUpdate)
       .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'proyectos' }, handleProjectDelete)
       .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'comentarios' }, handleCommentInsert)

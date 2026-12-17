@@ -9,6 +9,7 @@ import {
   sendWhatsAppMessage
 } from '../services/whatsapp.js';
 import { getBotDiagnostics } from '../bot/whatsappBot.js';
+import { getRealtimeHealth } from '../realtime/listeners.js';
 import { getSystemConfig } from '../services/systemConfig.js';
 import { toWhatsAppJid } from '../utils/phone.js';
 import {
@@ -58,7 +59,8 @@ router.get(
   (_req, res) => {
     res.json({
       ...getWhatsAppStatus(),
-      bot: getBotDiagnostics()
+      bot: getBotDiagnostics(),
+      realtime: getRealtimeHealth()
     });
   }
 );
