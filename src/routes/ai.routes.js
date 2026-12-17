@@ -306,9 +306,8 @@ router.post('/tts', requireAuth, async (req, res) => {
     const ttsModel = cfg.gemini_tts_model || 'gemini-3.8-flash-lite-tts';
     const ttsVoice = cfg.gemini_tts_voice || 'Puck';
     const cleanInput = String(input).replace(/\s+/g, ' ').trim();
-    const directedText = `Lee en español latinoamericano neutro con voz constante y natural, sin cambiar nunca al inglés:\n${cleanInput}`;
     const buildReqBody = (includeLangCode) => ({
-      contents: [{ parts: [{ text: directedText }] }],
+      contents: [{ parts: [{ text: cleanInput }] }],
       generationConfig: {
         temperature: 0.1,
         responseModalities: ['AUDIO'],
