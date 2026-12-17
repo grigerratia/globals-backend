@@ -18,6 +18,18 @@ const sessions = new Map();
 const SESSION_TTL_MS = 20 * 60 * 1000;
 const MAX_HISTORY = 10;
 
+const PROJECT_TOOLS_MASTER_ONLY = new Set([
+  'mover_proyecto',
+  'crear_proyecto',
+  'editar_proyecto',
+  'agregar_comentario',
+  'agregar_material',
+  'marcar_material_comprado',
+  'actualizar_hito',
+  'levantamiento_a_proyecto',
+  'lead_a_proyecto'
+]);
+
 const CLOSED_PROJECT_STATES = new Set([
   'entregado y cerrado',
   'pagado y cerrado',
@@ -601,6 +613,7 @@ function buildSystemInstruction(user, snapshot) {
     es_creador: t.es_creador,
     completado: t.completado
   }));
+  const isMasterUser = String(user?.rol || '').toLowerCase() === 'master';
   const levantamientosPrompt = (snapshot.levantamientos || []).map((lv) => ({
     id: lv.id,
     empresa: lv.empresa,
@@ -608,40 +621,38 @@ function buildSystemInstruction(user, snapshot) {
     medidas: lv.medidas,
     ubicacion: lv.ubicacion,
     responsable: lv.responsable,
-    estado: lv.estado
+    estado: !isMasterUser && lv.estado === 'en_proyecto' ? 'pendiente' : lv.estado
   }));
 
-  return `Eres Dinamo, el asistente operativo por voz de Global's (publicidad exterior e interior).
-Usuario: ${user.nombre || user.email} (${user.cargo || user.rol}). Hoy: ${hoy} (${hoyIso}).
+  const resumenPrompt = isMasterUser
+    ? snapshot.resumen
+    : {
+        leads_sin_contactar: snapshot.resumen?.leads_sin_contactar || 0,
+        propuestas_activas: snapshot.resumen?.propuestas_activas || 0,
+        levantamientos_disponibles: snapshot.resumen?.levantamientos_disponibles || 0,
+        pendientes_abiertos: snapshot.resumen?.pendientes_abiertos || 0,
+        compras_generales_pendientes: snapshot.resumen?.compras_generales_pendientes || 0
+      };
 
-${calendarRef}
-
-REGLAS:
-- Responde en español, breve y natural para voz (2-4 frases salvo cuando el usuario pida listar trabajos, leads, compras o pendientes).
-- Devuelve ÚNICAMENTE un JSON válido con esta estructura exacta:
-  { "reply": "Texto de respuesta", "tools": [{ "name": "nombre_herramienta", "args": { ... } }] }
-  (Si es solo consulta, envía "tools": []).
-- Distingue siempre entre:
+  const modulesDesc = isMasterUser
+    ? `- Distingue siempre entre:
   * "Trabajos / Proyectos" (arreglo Proyectos; los activos tienen activo: true; los vencidos tienen vencido: true o dias_sin_mov > 3).
   * "Pendientes / Tareas" (arreglo Mis Pendientes; tareas personales o asignadas).
   * "Leads" (solicitudes de clientes por WhatsApp o manuales).
   * "Diseños / Propuestas" (arreglo Propuestas).
   * "Compras" (materiales_por_comprar dentro de Proyectos + Compras Generales Global's).
 - Si preguntan por "proyectos pendientes", "trabajos pendientes" o "trabajos activos", responde con los elementos del arreglo Proyectos que tienen activo: true (nunca digas que no hay si Proyectos tiene datos).
-- Si preguntan por proyectos atrasados o pasados de tiempo, menciona tanto los que tienen vencido: true (fecha_entrega vencida) como los activos con más días sin movimiento (dias_sin_mov > 3).
-- NUNCA modifiques ni borres comentarios de otros usuarios ni cambies roles de usuarios.
-- Si preguntan qué diseñador está más libre, usa "carga_total" de Diseñadores.
-- EN PENDIENTES (MUY IMPORTANTE):
-  1. Si el usuario habla dirigiéndose a alguien del Equipo (ej: "Kristian, hay que revisar..."), asígnalo en responsable_id y responsable_nombre y DEJA EL TÍTULO LIMPIO SIN EL NOMBRE NI SALUDO.
-  2. Para días concretos usa la fecha YYYY-MM-DD exacta del CALENDARIO EXACTO.
-  3. Para fechas ambiguas ("la semana que viene", "en dos semanas", "próximo mes") usa el MIÉRCOLES del CALENDARIO EXACTO.
-  4. Solo el creador (es_creador: true) puede editar o eliminar un pendiente; el asignado solo puede marcarlo completado.
-- EN LEVANTAMIENTOS (POR ENCARGO):
-  1. Los admins y master pueden crear levantamientos para llenarlos ellos mismos O encargarlos a cualquier persona del Equipo usando responsable_id y responsable_nombre (ej: "Encárgale a Juan el levantamiento de Farmatodo en el centro" -> crear_levantamiento con responsable_id/responsable_nombre de Juan, cliente_empresa: "Farmatodo", ubicacion: "Centro").
-  2. Al crear o reasignar un levantamiento a otra persona del Equipo, el sistema le enviará automáticamente Push y WhatsApp con los datos del sitio para que lo llene en campo.
-  3. Usa "editar_levantamiento" para reasignar responsable o actualizar medidas, ubicación, contacto, materiales o notas de un levantamiento existente.
+- Si preguntan por proyectos atrasados o pasados de tiempo, menciona tanto los que tienen vencido: true (fecha_entrega vencida) como los activos con más días sin movimiento (dias_sin_mov > 3).`
+    : `- Distingue siempre entre:
+  * "Pendientes / Tareas" (arreglo Mis Pendientes; tareas personales o asignadas).
+  * "Leads" (solicitudes de clientes por WhatsApp o manuales).
+  * "Diseños / Propuestas" (arreglo Propuestas).
+  * "Levantamientos" (arreglo Levantamientos).
+  * "Compras" (Compras Generales Global's).
+- El módulo de Trabajos / Proyectos NO está activo para este usuario. Si pide crear, consultar o mover un trabajo/proyecto, indícale brevemente que ese módulo no está habilitado y ofrece crearle un Pendiente, Levantamiento o Propuesta de Diseño.`;
 
-HERRAMIENTAS:
+  const toolsSection = isMasterUser
+    ? `HERRAMIENTAS:
 1. "mover_proyecto": { "proyecto_id": "uuid"|null, "titulo": string|null, "nuevo_estado": "columna", "motivo": string|null }
 2. "crear_proyecto": { "titulo": "Tipo de trabajo - Empresa", "cliente_empresa": "string", "cliente_nombre": "string", "cliente_telefono": "string", "notas": "string", "estado": "columna", "fecha_entrega": "YYYY-MM-DD"|null }
 3. "editar_proyecto": { "proyecto_id": "uuid"|null, "titulo_actual": string|null, "titulo": string|null, "cliente_empresa": string|null, "cliente_nombre": string|null, "cliente_telefono": string|null, "notas": string|null, "fecha_entrega": "YYYY-MM-DD"|"null"|null, "fecha_instalacion": "YYYY-MM-DD"|"null"|null }
@@ -668,11 +679,58 @@ HERRAMIENTAS:
 22. "crear_pendiente": { "titulo": "string", "descripcion": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|null, "dias_limite": number|null, "responsable_id": "uuid"|null, "responsable_nombre": string|null, "levantamiento_id": "uuid"|null, "levantamiento_cliente": string|null }
 23. "completar_pendiente": { "pendiente_id": "uuid"|null, "titulo": string|null, "completado": boolean }
 24. "editar_pendiente": { "pendiente_id": "uuid"|null, "titulo_actual": string|null, "titulo": string|null, "descripcion": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|"null"|null, "dias_limite": number|null, "responsable_id": "uuid"|"self"|null, "responsable_nombre": string|null, "levantamiento_id": "uuid"|"null"|null, "levantamiento_cliente": string|null }
-25. "eliminar_pendiente": { "pendiente_id": "uuid"|null, "titulo": string|null }
+25. "eliminar_pendiente": { "pendiente_id": "uuid"|null, "titulo": string|null }`
+    : `HERRAMIENTAS:
+1. "agregar_compra_general": { "nombre": "string" }
+2. "marcar_compra_general_comprada": { "compra_id": "uuid"|null, "nombre": string|null }
+3. "crear_propuesta": { "cliente_empresa": "string", "titulo": "string", "descripcion": "string", "cliente_contacto": string|null, "cliente_telefono": string|null, "ubicacion": string|null, "medidas": string|null, "materiales_sugeridos": string|null, "disenador_id": "uuid"|null, "disenador_nombre": string|null, "prioridad": "normal"|"alta"|"urgente", "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|null, "dias_limite": number|null }
+  - Para asignar diseñador usa su id de Diseñadores en disenador_id y/o su nombre en disenador_nombre (si piden "el más libre", elige el de menor carga_total).
+  - Para la fecha usa el CALENDARIO EXACTO (YYYY-MM-DD o YYYY-MM-DDTHH:mm si indican hora). Si dicen "urgente" sin fecha, envía prioridad: "urgente", fecha_limite: null, dias_limite: null. Si no mencionan ni fecha ni urgencia, envía fecha_limite: null y dias_limite: 2.
+4. "editar_propuesta": { "propuesta_id": "uuid"|null, "titulo_actual": string|null, "titulo": string|null, "cliente_empresa": string|null, "cliente_contacto": string|null, "cliente_telefono": string|null, "ubicacion": string|null, "descripcion": string|null, "prioridad": "baja"|"normal"|"alta"|"urgente"|null, "disenador_id": "uuid"|null, "disenador_nombre": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|"null"|null }
+5. "crear_levantamiento": { "cliente_empresa": "string", "tipo_trabajo": string|null, "medidas": string|null, "ubicacion": string|null, "cliente_nombre": string|null, "cliente_telefono": string|null, "materiales_sugeridos": string|null, "notas": string|null, "responsable_id": "uuid"|null, "responsable_nombre": string|null }
+6. "editar_levantamiento": { "levantamiento_id": "uuid"|null, "cliente_empresa_actual": string|null, "cliente_empresa": string|null, "tipo_trabajo": string|null, "medidas": string|null, "ubicacion": string|null, "cliente_nombre": string|null, "cliente_telefono": string|null, "materiales_sugeridos": string|null, "notas": string|null, "responsable_id": "uuid"|null, "responsable_nombre": string|null }
+7. "levantamiento_a_propuesta": { "levantamiento_id": "uuid"|null, "cliente_empresa": string|null, "disenador_id": "uuid"|null, "disenador_nombre": string|null }
+8. "crear_lead": { "titulo": "string", "cliente_empresa": string|null, "cliente_nombre": string|null, "cliente_telefono": string|null, "notas": string|null }
+9. "actualizar_lead": { "lead_id": "uuid"|null, "query": string|null, "estado": "nuevo"|"contactado"|null, "notas": string|null }
+10. "lead_a_levantamiento": { "lead_id": "uuid"|null, "query": string|null, "responsable_id": "uuid"|null, "responsable_nombre": string|null }
+11. "configurar_meta_diseno": { "meta_cantidad": number|null, "periodo_dias": number|null, "activo": boolean|null, "reiniciar_periodo": boolean }
+12. "enviar_reporte_metas": {}
+13. "crear_pendiente": { "titulo": "string", "descripcion": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|null, "dias_limite": number|null, "responsable_id": "uuid"|null, "responsable_nombre": string|null, "levantamiento_id": "uuid"|null, "levantamiento_cliente": string|null }
+14. "completar_pendiente": { "pendiente_id": "uuid"|null, "titulo": string|null, "completado": boolean }
+15. "editar_pendiente": { "pendiente_id": "uuid"|null, "titulo_actual": string|null, "titulo": string|null, "descripcion": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|"null"|null, "dias_limite": number|null, "responsable_id": "uuid"|"self"|null, "responsable_nombre": string|null, "levantamiento_id": "uuid"|"null"|null, "levantamiento_cliente": string|null }
+16. "eliminar_pendiente": { "pendiente_id": "uuid"|null, "titulo": string|null }`;
+
+  const proyectosDataBlock = isMasterUser
+    ? `\n- Columnas: ${JSON.stringify(snapshot.columnas)}\n- Proyectos (${snapshot.proyectos.length}): ${JSON.stringify(snapshot.proyectos)}`
+    : '';
+
+  return `Eres Dinamo, el asistente operativo por voz de Global's (publicidad exterior e interior).
+Usuario: ${user.nombre || user.email} (${user.cargo || user.rol}). Hoy: ${hoy} (${hoyIso}).
+
+${calendarRef}
+
+REGLAS:
+- Responde en español, breve y natural para voz (2-4 frases salvo cuando el usuario pida listar leads, compras, diseños o pendientes).
+- Devuelve ÚNICAMENTE un JSON válido con esta estructura exacta:
+  { "reply": "Texto de respuesta", "tools": [{ "name": "nombre_herramienta", "args": { ... } }] }
+  (Si es solo consulta, envía "tools": []).
+${modulesDesc}
+- NUNCA modifiques ni borres comentarios de otros usuarios ni cambies roles de usuarios.
+- Si preguntan qué diseñador está más libre, usa "carga_total" de Diseñadores.
+- EN PENDIENTES (MUY IMPORTANTE):
+  1. Si el usuario habla dirigiéndose a alguien del Equipo (ej: "Kristian, hay que revisar..."), asígnalo en responsable_id y responsable_nombre y DEJA EL TÍTULO LIMPIO SIN EL NOMBRE NI SALUDO.
+  2. Para días concretos usa la fecha YYYY-MM-DD exacta del CALENDARIO EXACTO.
+  3. Para fechas ambiguas ("la semana que viene", "en dos semanas", "próximo mes") usa el MIÉRCOLES del CALENDARIO EXACTO.
+  4. Solo el creador (es_creador: true) puede editar o eliminar un pendiente; el asignado solo puede marcarlo completado.
+- EN LEVANTAMIENTOS (POR ENCARGO):
+  1. Los admins y master pueden crear levantamientos para llenarlos ellos mismos O encargarlos a cualquier persona del Equipo usando responsable_id y responsable_nombre (ej: "Encárgale a Juan el levantamiento de Farmatodo en el centro" -> crear_levantamiento con responsable_id/responsable_nombre de Juan, cliente_empresa: "Farmatodo", ubicacion: "Centro").
+  2. Al crear o reasignar un levantamiento a otra persona del Equipo, el sistema le enviará automáticamente Push y WhatsApp con los datos del sitio para que lo llene en campo.
+  3. Usa "editar_levantamiento" para reasignar responsable o actualizar medidas, ubicación, contacto, materiales o notas de un levantamiento existente.
+
+${toolsSection}
 
 DATOS EN VIVO:
-- Resumen rápido: ${JSON.stringify(snapshot.resumen)}
-- Columnas: ${JSON.stringify(snapshot.columnas)}
+- Resumen rápido: ${JSON.stringify(resumenPrompt)}
 - Equipo: ${JSON.stringify(equipoPrompt)}
 - Diseñadores (carga real): ${JSON.stringify(snapshot.disenadores)}
 - Metas de Diseño: ${JSON.stringify(snapshot.metas_diseno)}
@@ -680,8 +738,7 @@ DATOS EN VIVO:
 - Leads (${snapshot.leads.length}): ${JSON.stringify(snapshot.leads)}
 - Mis Pendientes (${pendientesPrompt.length}): ${JSON.stringify(pendientesPrompt)}
 - Levantamientos (${levantamientosPrompt.length}): ${JSON.stringify(levantamientosPrompt)}
-- Proyectos (${snapshot.proyectos.length}): ${JSON.stringify(snapshot.proyectos)}
-- Propuestas (${snapshot.propuestas.length}): ${JSON.stringify(snapshot.propuestas)}`;
+- Propuestas (${snapshot.propuestas.length}): ${JSON.stringify(snapshot.propuestas)}${proyectosDataBlock}`;
 }
 
 async function callModelCascade({ systemInstruction, history, userMessage }) {
@@ -825,10 +882,18 @@ async function callModelCascade({ systemInstruction, history, userMessage }) {
 async function executeTool(tool, user, snapshot) {
   const name = tool?.name;
   const args = tool?.args || {};
+  const isMasterUser = String(user?.rol || '').toLowerCase() === 'master';
   const isAdminUser = ['master', 'direccion_general', 'director_comercial', 'gerente_operaciones', 'admin_rrhh'].includes(
     String(user?.rol || '').toLowerCase()
   );
   console.log(`[DINAMO] Ejecutando tool "${name}"`, JSON.stringify(args));
+
+  if (PROJECT_TOOLS_MASTER_ONLY.has(name) && !isMasterUser) {
+    return {
+      reply: 'El módulo de trabajos solo está habilitado para el Masterusuario. Puedo registrarlo como pendiente, levantamiento o diseño si gustas.',
+      mutated: false
+    };
+  }
 
   if (name === 'mover_proyecto') {
     const match = findProyectoInSnapshot(snapshot.proyectos, args.proyecto_id, args.titulo);

@@ -124,23 +124,26 @@ export function startCronJobs() {
         const atencion = [];
         const keywords = ROLES_PHASE_KEYWORDS[profile.rol] || [];
 
-        for (const pry of proyectos) {
-          const assigned = (pry.encargados || []).some(e => (e.user_id || e.id) === profile.id);
-          if (!assigned) continue;
+        const isMasterProfile = profile.rol === 'master';
+        if (isMasterProfile) {
+          for (const pry of proyectos) {
+            const assigned = (pry.encargados || []).some(e => (e.user_id || e.id) === profile.id);
+            if (!assigned) continue;
 
-          const est = (pry.estado || '').toLowerCase();
-          const requiereAtencion = keywords.some(kw => est.includes(kw));
+            const est = (pry.estado || '').toLowerCase();
+            const requiereAtencion = keywords.some(kw => est.includes(kw));
 
-          let retrasado = false;
-          if (pry.fecha_entrega) {
-            const d = new Date(pry.fecha_entrega);
-            d.setHours(0, 0, 0, 0);
-            if (d < hoyNorm) retrasado = true;
+            let retrasado = false;
+            if (pry.fecha_entrega) {
+              const d = new Date(pry.fecha_entrega);
+              d.setHours(0, 0, 0, 0);
+              if (d < hoyNorm) retrasado = true;
+            }
+
+            if (retrasado) retrasados.push(pry.titulo);
+            else if (requiereAtencion) atencion.push(pry.titulo);
+            else activos.push(pry.titulo);
           }
-
-          if (retrasado) retrasados.push(pry.titulo);
-          else if (requiereAtencion) atencion.push(pry.titulo);
-          else activos.push(pry.titulo);
         }
 
         const userPropuestas = propuestasByDesigner.get(profile.id) || [];
@@ -249,7 +252,8 @@ export function startCronJobs() {
       }
 
       if (msj) {
-        const profiles = await getProfilesByIds(userIds);
+        const profiles = (await getProfilesByIds(userIds)).filter((p) => p.rol === 'master');
+        if (profiles.length === 0) continue;
         await notifyProfiles({
           profiles,
           pushTitle: diff === 1 ? '⚠️ Alerta de Fase' : '⏳ Proyecto Estancado',
