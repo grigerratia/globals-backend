@@ -35,7 +35,16 @@ router.get('/api/seasonal-theme', async (_req, res) => {
     return res.json({ seasonalTheme: cfg.seasonal_theme });
   } catch {
     return res.json({
-      seasonalTheme: { mode: 'none', message: '', effect: false, custom_color: '#F29718', custom_emoji: '' }
+      seasonalTheme: {
+        mode: 'none',
+        message: '',
+        effect: false,
+        bg_style: 'gradient',
+        color_1: '#B91C1C',
+        color_2: '#15803D',
+        custom_color: '#B91C1C',
+        custom_emoji: ''
+      }
     });
   }
 });
@@ -49,7 +58,16 @@ router.get('/api/ui-preferences', requireAuth, async (req, res) => {
   } catch {
     return res.json({
       fontSizePx: 16,
-      seasonalTheme: { mode: 'none', message: '', effect: false, custom_color: '#F29718', custom_emoji: '' }
+      seasonalTheme: {
+        mode: 'none',
+        message: '',
+        effect: false,
+        bg_style: 'gradient',
+        color_1: '#B91C1C',
+        color_2: '#15803D',
+        custom_color: '#B91C1C',
+        custom_emoji: ''
+      }
     });
   }
 });

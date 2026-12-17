@@ -36,7 +36,10 @@ export const DEFAULT_SYSTEM_CONFIG = {
     mode: 'navidad',
     message: "¡Feliz Navidad, equipo Global's!",
     effect: true,
-    custom_color: '#F29718',
+    bg_style: 'gradient',
+    color_1: '#B91C1C',
+    color_2: '#15803D',
+    custom_color: '#B91C1C',
     custom_emoji: '✨'
   }
 };
@@ -119,18 +122,29 @@ function sanitizeUserFontMap(raw) {
 
 const VALID_SEASON_MODES = new Set(['none', 'navidad', 'ano_nuevo', 'personalizado']);
 
+const SEASON_DEFAULT_COLORS = {
+  navidad: { color_1: '#B91C1C', color_2: '#15803D' },
+  ano_nuevo: { color_1: '#92400E', color_2: '#D97706' },
+  personalizado: { color_1: '#F29718', color_2: '#DC830A' },
+  none: { color_1: '#F29718', color_2: '#DC830A' }
+};
+
 function sanitizeSeasonalTheme(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return { ...DEFAULT_SYSTEM_CONFIG.seasonal_theme };
   }
   const modeRaw = String(raw.mode || 'none').trim().toLowerCase();
   const mode = VALID_SEASON_MODES.has(modeRaw) ? modeRaw : 'none';
+  const modeDefaults = SEASON_DEFAULT_COLORS[mode] || SEASON_DEFAULT_COLORS.none;
   const message = String(raw.message ?? '').trim().slice(0, 120);
   const effect = raw.effect === undefined ? true : Boolean(raw.effect);
-  const customColorRaw = String(raw.custom_color || '').trim();
-  const custom_color = /^#[0-9a-fA-F]{6}$/.test(customColorRaw) ? customColorRaw : '#F29718';
+  const bg_style = raw.bg_style === 'solid' ? 'solid' : 'gradient';
+  const c1Raw = String(raw.color_1 || raw.custom_color || '').trim();
+  const c2Raw = String(raw.color_2 || '').trim();
+  const color_1 = /^#[0-9a-fA-F]{6}$/.test(c1Raw) ? c1Raw : modeDefaults.color_1;
+  const color_2 = /^#[0-9a-fA-F]{6}$/.test(c2Raw) ? c2Raw : modeDefaults.color_2;
   const custom_emoji = String(raw.custom_emoji ?? '').trim().slice(0, 8);
-  return { mode, message, effect, custom_color, custom_emoji };
+  return { mode, message, effect, bg_style, color_1, color_2, custom_color: color_1, custom_emoji };
 }
 
 export function mergeWithDefaults(raw = {}) {
