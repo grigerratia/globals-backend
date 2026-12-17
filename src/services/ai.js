@@ -7,8 +7,101 @@ import {
 } from './systemConfig.js';
 
 const globalAiRequests = [];
-const MAX_RPM = 12;
+const MAX_RPM = 30;
 const DEFAULT_MODEL_TIMEOUT_MS = 12000;
+const MAX_COOLDOWN_ENTRIES = 100;
+
+const modelCooldowns = new Map();
+const geminiKeyCooldowns = new Map();
+let stickyGoogleKeyIndex = 0;
+
+function trimMapToLimit(map, limit = MAX_COOLDOWN_ENTRIES) {
+  while (map.size > limit) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) break;
+    map.delete(oldestKey);
+  }
+}
+
+export function isModelInCooldown(provider, id) {
+  const key = `${provider}:${id}`;
+  const entry = modelCooldowns.get(key);
+  if (!entry) return false;
+  if (Date.now() >= entry.until) {
+    modelCooldowns.delete(key);
+    return false;
+  }
+  return true;
+}
+
+export function markModelFailure(provider, id, errMsg = '') {
+  const msg = String(errMsg || '');
+  const isPermanentLike =
+    /404|not found|does not exist|you do not have access|permission denied|unsupported/i.test(msg);
+  const isTransient =
+    /429|503|500|quota|exhausted|timeout|abort|overloaded|unavailable/i.test(msg);
+  const durationMs = isPermanentLike ? 600_000 : isTransient ? 90_000 : 45_000;
+
+  const key = `${provider}:${id}`;
+  modelCooldowns.set(key, {
+    until: Date.now() + durationMs,
+    reason: msg.slice(0, 120)
+  });
+  trimMapToLimit(modelCooldowns);
+}
+
+export function markModelSuccess(provider, id) {
+  modelCooldowns.delete(`${provider}:${id}`);
+}
+
+export function pickHealthyCascade(cascade = []) {
+  if (!Array.isArray(cascade) || cascade.length === 0) return [];
+  const healthy = cascade.filter((m) => !isModelInCooldown(m.provider, m.id));
+  if (healthy.length > 0) return healthy;
+  // Fail-open: si todos entraron en cooldown, limpiar para no bloquear nunca la app
+  modelCooldowns.clear();
+  return [...cascade];
+}
+
+export function getNextHealthyGeminiKeyIndex(triedSet = new Set()) {
+  const total = env.geminiKeys.length;
+  if (total === 0) return -1;
+  if (stickyGoogleKeyIndex >= total) stickyGoogleKeyIndex = 0;
+
+  const now = Date.now();
+  // 1) Buscar primero una llave no probada que no esté en cooldown
+  for (let offset = 0; offset < total; offset++) {
+    const idx = (stickyGoogleKeyIndex + offset) % total;
+    if (triedSet.has(idx)) continue;
+    const until = geminiKeyCooldowns.get(idx);
+    if (!until || now >= until) {
+      if (until) geminiKeyCooldowns.delete(idx);
+      return idx;
+    }
+  }
+  // 2) Fallback: primera llave aún no probada en este ciclo
+  for (let offset = 0; offset < total; offset++) {
+    const idx = (stickyGoogleKeyIndex + offset) % total;
+    if (!triedSet.has(idx)) return idx;
+  }
+  return -1;
+}
+
+export function markGeminiKeyFailure(keyIdx, errMsg = '') {
+  const total = env.geminiKeys.length;
+  if (total === 0 || keyIdx < 0) return;
+  const msg = String(errMsg || '');
+  const isInvalidKey = /403|api key not valid|permission/i.test(msg);
+  const durationMs = isInvalidKey ? 600_000 : 90_000;
+  geminiKeyCooldowns.set(keyIdx, Date.now() + durationMs);
+  stickyGoogleKeyIndex = (keyIdx + 1) % total;
+}
+
+export function markGeminiKeySuccess(keyIdx) {
+  if (keyIdx < 0) return;
+  geminiKeyCooldowns.delete(keyIdx);
+  stickyGoogleKeyIndex = keyIdx;
+}
 
 export function checkAiRateLimit() {
   const now = Date.now();
@@ -53,24 +146,27 @@ export async function generateWithCascade({
   maxTokens = null
 }) {
   const runtime = await getModelCascade();
-  const cascade = runtime.cascade;
+  const cascade = pickHealthyCascade(runtime.cascade);
   const effectiveTimeoutMs = timeoutMs || runtime.timeoutMs || DEFAULT_MODEL_TIMEOUT_MS;
   if (cascade.length === 0) {
     throw new Error('No hay modelos ni claves de IA configuradas en el servidor.');
   }
 
-  let currentGoogleKeyIndex = 0;
   let lastError = null;
 
   for (let i = 0; i < cascade.length; i++) {
     const currentModel = cascade[i];
-    let keysTried = 0;
+    const triedGoogleKeys = new Set();
 
     while (true) {
+      let currentKeyIdx = -1;
       try {
         if (currentModel.provider === 'google') {
-          if (env.geminiKeys.length === 0) break;
-          const apiKey = env.geminiKeys[currentGoogleKeyIndex];
+          currentKeyIdx = getNextHealthyGeminiKeyIndex(triedGoogleKeys);
+          if (currentKeyIdx === -1) break;
+          triedGoogleKeys.add(currentKeyIdx);
+
+          const apiKey = env.geminiKeys[currentKeyIdx];
           const genAI = new GoogleGenerativeAI(apiKey);
 
           const runGeminiCascade = async (includeThinking) => {
@@ -93,9 +189,17 @@ export async function generateWithCascade({
                 effectiveTimeoutMs,
                 `Gemini ${currentModel.id} timeout`
               );
+              const text = result.response.text();
+              if (!text || !text.trim()) throw new Error(`Respuesta vacía de ${currentModel.id}`);
+              if (jsonMode) {
+                const parsedCheck = safeParseJson(text);
+                if (!parsedCheck || typeof parsedCheck !== 'object') {
+                  throw new Error(`JSON inválido de ${currentModel.id}`);
+                }
+              }
               const updatedHistory = await chat.getHistory();
               return {
-                text: result.response.text(),
+                text,
                 model: currentModel.id,
                 history: updatedHistory
               };
@@ -106,6 +210,13 @@ export async function generateWithCascade({
               `Gemini ${currentModel.id} timeout`
             );
             const text = result.response.text();
+            if (!text || !text.trim()) throw new Error(`Respuesta vacía de ${currentModel.id}`);
+            if (jsonMode) {
+              const parsedCheck = safeParseJson(text);
+              if (!parsedCheck || typeof parsedCheck !== 'object') {
+                throw new Error(`JSON inválido de ${currentModel.id}`);
+              }
+            }
             return {
               text,
               model: currentModel.id,
@@ -117,14 +228,19 @@ export async function generateWithCascade({
           };
 
           const hasLowThinking = Object.keys(getGeminiLowThinkingConfig(currentModel.id)).length > 0;
+          let out;
           try {
-            return await runGeminiCascade(hasLowThinking);
+            out = await runGeminiCascade(hasLowThinking);
           } catch (gErr) {
             if (hasLowThinking && isThinkingConfigError(gErr?.message)) {
-              return await runGeminiCascade(false);
+              out = await runGeminiCascade(false);
+            } else {
+              throw gErr;
             }
-            throw gErr;
           }
+          markGeminiKeySuccess(currentKeyIdx);
+          markModelSuccess('google', currentModel.id);
+          return out;
         }
 
         if (currentModel.provider === 'cohere') {
@@ -155,12 +271,20 @@ export async function generateWithCascade({
 
           const data = await response.json();
           const text = data.text || '';
+          if (!text || !text.trim()) throw new Error(`Respuesta vacía de ${currentModel.id}`);
+          if (jsonMode) {
+            const parsedCheck = safeParseJson(text);
+            if (!parsedCheck || typeof parsedCheck !== 'object') {
+              throw new Error(`JSON inválido de ${currentModel.id}`);
+            }
+          }
           const updatedHistory = [
             ...history,
             { role: 'user', parts: [{ text: prompt }] },
             { role: 'model', parts: [{ text }] }
           ];
 
+          markModelSuccess('cohere', currentModel.id);
           return { text, model: currentModel.id, history: updatedHistory };
         }
 
@@ -212,12 +336,20 @@ export async function generateWithCascade({
 
           const data = await response.json();
           const text = data.choices?.[0]?.message?.content || '';
+          if (!text || !text.trim()) throw new Error(`Respuesta vacía de ${currentModel.id}`);
+          if (jsonMode) {
+            const parsedCheck = safeParseJson(text);
+            if (!parsedCheck || typeof parsedCheck !== 'object') {
+              throw new Error(`JSON inválido de ${currentModel.id}`);
+            }
+          }
           const updatedHistory = [
             ...history,
             { role: 'user', parts: [{ text: prompt }] },
             { role: 'model', parts: [{ text }] }
           ];
 
+          markModelSuccess('groq', currentModel.id);
           return { text, model: currentModel.id, history: updatedHistory };
         }
 
@@ -226,13 +358,17 @@ export async function generateWithCascade({
         lastError = err;
         console.warn(`[AI] Falló ${currentModel.id} (${currentModel.provider}): ${err.message}`);
 
-        const isQuota = /429|insufficient_quota|Resource has been exhausted/i.test(err.message);
-        if (currentModel.provider === 'google' && isQuota && keysTried + 1 < env.geminiKeys.length) {
-          keysTried++;
-          currentGoogleKeyIndex = (currentGoogleKeyIndex + 1) % env.geminiKeys.length;
-          console.warn(`[AI] Rotando clave Gemini (${keysTried + 1}/${env.geminiKeys.length})...`);
-          continue;
+        const isKeyAuthOrQuota = /429|403|api key not valid|insufficient_quota|Resource has been exhausted/i.test(
+          err.message
+        );
+        if (currentModel.provider === 'google' && isKeyAuthOrQuota && currentKeyIdx !== -1) {
+          markGeminiKeyFailure(currentKeyIdx, err.message);
+          if (triedGoogleKeys.size < env.geminiKeys.length) {
+            console.warn(`[AI] Rotando clave Gemini (${triedGoogleKeys.size + 1}/${env.geminiKeys.length})...`);
+            continue;
+          }
         }
+        markModelFailure(currentModel.provider, currentModel.id, err.message);
         break;
       }
     }

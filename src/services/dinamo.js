@@ -1,7 +1,15 @@
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import { env } from '../config/env.js';
 import { supabase } from '../config/supabase.js';
-import { safeParseJson } from './ai.js';
+import {
+  safeParseJson,
+  pickHealthyCascade,
+  markModelFailure,
+  markModelSuccess,
+  getNextHealthyGeminiKeyIndex,
+  markGeminiKeyFailure,
+  markGeminiKeySuccess
+} from './ai.js';
 import {
   computeDesignerGoalsProgress,
   updateDesignerGoalsConfig,
@@ -251,6 +259,56 @@ function stripFechaLimiteWithNoteFallback(row) {
   return copy;
 }
 
+const MAX_SESSIONS = 100;
+const STOP_WORDS_ES = new Set([
+  'el', 'la', 'los', 'las', 'un', 'una', 'unos', 'unas',
+  'de', 'del', 'al', 'para', 'por', 'con', 'sin', 'en',
+  'que', 'este', 'esta', 'ese', 'esa', 'esto', 'eso',
+  'sobre', 'hacia', 'desde', 'como', 'todo', 'muy', 'mas'
+]);
+
+function findBestByTokens(list = [], queryArg = null, getHaystack) {
+  const normQ = normalizeMatch(queryArg);
+  if (!normQ || !Array.isArray(list) || list.length === 0) return null;
+
+  const rawTokens = normQ
+    .split(/[\s,.;:!?()\-_/]+/)
+    .filter((t) => t.length >= 3 && !STOP_WORDS_ES.has(t));
+  if (rawTokens.length === 0) return null;
+
+  let bestItem = null;
+  let bestScore = 0;
+  let secondScore = 0;
+
+  for (const item of list) {
+    const rawHay = normalizeMatch(getHaystack(item));
+    if (!rawHay) continue;
+    const foldedHay = phoneticFoldEs(rawHay);
+
+    let hits = 0;
+    for (const tok of rawTokens) {
+      const fTok = phoneticFoldEs(tok);
+      if (rawHay.includes(tok) || (fTok.length >= 3 && foldedHay.includes(fTok))) {
+        hits++;
+      }
+    }
+
+    if (hits > bestScore) {
+      secondScore = bestScore;
+      bestScore = hits;
+      bestItem = item;
+    } else if (hits > secondScore) {
+      secondScore = hits;
+    }
+  }
+
+  const ratio = bestScore / rawTokens.length;
+  if (bestItem && bestScore >= 1 && ratio >= 0.5 && bestScore > secondScore) {
+    return bestItem;
+  }
+  return null;
+}
+
 function findProyectoInSnapshot(proyectos = [], idArg = null, queryArg = null) {
   if (idArg) {
     const byId = proyectos.find((p) => String(p.id) === String(idArg).trim());
@@ -263,6 +321,7 @@ function findProyectoInSnapshot(proyectos = [], idArg = null, queryArg = null) {
     proyectos.find((p) => normalizeMatch(p.titulo).includes(needle)) ||
     proyectos.find((p) => normalizeMatch(`${p.titulo} ${p.empresa} ${p.contacto}`).includes(needle)) ||
     proyectos.find((p) => needle.includes(normalizeMatch(p.titulo)) && normalizeMatch(p.titulo).length >= 4) ||
+    findBestByTokens(proyectos, queryArg || idArg, (p) => `${p.titulo} ${p.empresa} ${p.contacto}`) ||
     null
   );
 }
@@ -277,6 +336,8 @@ function findPropuestaInSnapshot(propuestas = [], idArg = null, queryArg = null)
   return (
     propuestas.find((p) => normalizeMatch(p.titulo) === needle) ||
     propuestas.find((p) => normalizeMatch(`${p.titulo} ${p.empresa}`).includes(needle)) ||
+    propuestas.find((p) => normalizeMatch(`${p.titulo} ${p.empresa} ${p.contacto || ''} ${p.ubicacion || ''}`).includes(needle)) ||
+    findBestByTokens(propuestas, queryArg || idArg, (p) => `${p.titulo} ${p.empresa} ${p.contacto || ''} ${p.ubicacion || ''}`) ||
     null
   );
 }
@@ -290,8 +351,14 @@ function findLevantamientoInSnapshot(levantamientos = [], idArg = null, queryArg
   if (!needle) return null;
   return (
     levantamientos.find((l) =>
-      normalizeMatch(`${l.empresa || l.cliente_empresa || ''} ${l.trabajo || l.tipo_trabajo || ''}`).includes(needle)
-    ) || null
+      normalizeMatch(`${l.empresa || l.cliente_empresa || ''} ${l.trabajo || l.tipo_trabajo || ''} ${l.ubicacion || ''}`).includes(needle)
+    ) ||
+    findBestByTokens(
+      levantamientos,
+      queryArg || idArg,
+      (l) => `${l.empresa || l.cliente_empresa || ''} ${l.trabajo || l.tipo_trabajo || ''} ${l.ubicacion || ''} ${l.contacto || ''}`
+    ) ||
+    null
   );
 }
 
@@ -304,8 +371,10 @@ function findLeadInSnapshot(leads = [], idArg = null, queryArg = null) {
   if (!needle) return null;
   return (
     leads.find((l) =>
-      normalizeMatch(`${l.titulo || ''} ${l.empresa || ''} ${l.contacto || ''}`).includes(needle)
-    ) || null
+      normalizeMatch(`${l.titulo || ''} ${l.empresa || ''} ${l.contacto || ''} ${l.telefono || ''}`).includes(needle)
+    ) ||
+    findBestByTokens(leads, queryArg || idArg, (l) => `${l.titulo || ''} ${l.empresa || ''} ${l.contacto || ''} ${l.telefono || ''}`) ||
+    null
   );
 }
 
@@ -320,6 +389,7 @@ function findPendienteInSnapshot(pendientes = [], idArg = null, titleArg = null)
     pendientes.find((t) => normalizeMatch(t.titulo) === needle) ||
     pendientes.find((t) => normalizeMatch(t.titulo).includes(needle)) ||
     pendientes.find((t) => needle.includes(normalizeMatch(t.titulo)) && normalizeMatch(t.titulo).length >= 4) ||
+    findBestByTokens(pendientes, titleArg || idArg, (t) => `${t.titulo || ''} ${t.responsable_nombre || ''} ${t.descripcion || ''}`) ||
     null
   );
 }
@@ -334,6 +404,7 @@ function findCompraGeneralInSnapshot(compras = [], idArg = null, nameArg = null)
   return (
     compras.find((c) => normalizeMatch(c.nombre) === needle) ||
     compras.find((c) => normalizeMatch(c.nombre).includes(needle)) ||
+    findBestByTokens(compras, nameArg || idArg, (c) => c.nombre || '') ||
     null
   );
 }
@@ -386,23 +457,28 @@ function buildDefaultLeaders(profiles = []) {
 
 async function buildLiveSnapshot(user) {
   const t0 = Date.now();
+  const isMasterUser = String(user?.rol || '').toLowerCase() === 'master';
   const [colsRes, proysRes, propsRes, profsRes, levsRes, leadsRes, comprasRes, pendRes, goalsProgress] =
     await Promise.all([
-      supabase.from('columnas').select('nombre, orden').order('orden', { ascending: true }),
-      supabase
-        .from('proyectos')
-        .select(
-          'id, titulo, cliente_empresa, cliente_nombre, cliente_telefono, estado, fecha_creacion, fecha_entrega, fecha_instalacion, fecha_ultima_actualizacion, materiales, encargados, levantamiento_fecha, presupuesto_aprobado, diseno_aprobado_cliente, materiales_comprados, instalado, pagado_completo'
-        )
-        .not('estado', 'in', '("Cancelado_Oculto","Archivado")')
-        .order('fecha_ultima_actualizacion', { ascending: false })
-        .limit(100),
+      isMasterUser
+        ? supabase.from('columnas').select('nombre, orden').order('orden', { ascending: true })
+        : Promise.resolve({ data: [], error: null }),
+      isMasterUser
+        ? supabase
+            .from('proyectos')
+            .select(
+              'id, titulo, cliente_empresa, cliente_nombre, cliente_telefono, estado, fecha_creacion, fecha_entrega, fecha_instalacion, fecha_ultima_actualizacion, materiales, encargados, levantamiento_fecha, presupuesto_aprobado, diseno_aprobado_cliente, materiales_comprados, instalado, pagado_completo'
+            )
+            .not('estado', 'in', '("Cancelado_Oculto","Archivado")')
+            .order('fecha_ultima_actualizacion', { ascending: false })
+            .limit(100)
+        : Promise.resolve({ data: [], error: null }),
       supabase
         .from('propuestas_diseno')
-        .select('id, titulo, cliente_empresa, estado, prioridad, fecha_limite, disenador_id')
+        .select('id, titulo, cliente_empresa, cliente_contacto, cliente_telefono, ubicacion, descripcion, estado, prioridad, fecha_limite, disenador_id, creado_por, hoja_levantamiento, created_at')
         .not('estado', 'in', '("convertido_proyecto","rechazado_cliente")')
         .order('created_at', { ascending: false })
-        .limit(40),
+        .limit(45),
       supabase
         .from('profiles')
         .select('id, nombre, email, telefono, rol, cargo')
@@ -413,18 +489,18 @@ async function buildLiveSnapshot(user) {
         .select('*')
         .neq('estado', 'archivado')
         .order('created_at', { ascending: false })
-        .limit(35),
+        .limit(40),
       supabase
         .from('leads')
         .select('id, titulo, cliente_empresa, cliente_nombre, cliente_telefono, notas, fuente, estado, levantamiento_id, pendiente_id, proyecto_id, created_at')
         .order('created_at', { ascending: false })
-        .limit(30),
+        .limit(35),
       supabase
         .from('compras_generales')
         .select('id, nombre, comprado, created_at')
         .eq('comprado', false)
         .order('created_at', { ascending: false })
-        .limit(30),
+        .limit(35),
       user?.id
         ? supabase
             .from('pendientes')
@@ -520,11 +596,19 @@ async function buildLiveSnapshot(user) {
         !['aprobado_interno', 'presentado_cliente'].includes(pr.estado) &&
         new Date(pr.fecha_limite).getTime() < now
     );
+    const hoja = pr.hoja_levantamiento && typeof pr.hoja_levantamiento === 'object' ? pr.hoja_levantamiento : {};
     return {
       id: pr.id,
       titulo: pr.titulo,
       empresa: pr.cliente_empresa,
+      contacto: pr.cliente_contacto || '',
+      telefono: pr.cliente_telefono || '',
+      ubicacion: pr.ubicacion || '',
+      descripcion: String(pr.descripcion || '').slice(0, 220),
+      medidas: hoja.medidas || '',
+      materiales_sugeridos: hoja.materiales_sugeridos || '',
       estado: pr.estado,
+      por_aprobar: pr.estado === 'en_revision',
       prioridad: pr.prioridad,
       limite: pr.fecha_limite,
       vencida,
@@ -536,32 +620,42 @@ async function buildLiveSnapshot(user) {
     .filter((p) => p.rol === 'disenador' || p.rol === 'lider_creativo' || /diseñ|disen|creativo/i.test(p.cargo || ''))
     .map((d) => {
       const carga_propuestas = propCarga[d.id] || 0;
-      const carga_proyectos = proyCarga[d.id] || 0;
+      const carga_proyectos = isMasterUser ? (proyCarga[d.id] || 0) : 0;
       return {
         id: d.id,
         nombre: d.nombre,
         carga_propuestas,
-        carga_proyectos,
+        ...(isMasterUser ? { carga_proyectos } : {}),
         carga_total: carga_propuestas + carga_proyectos
       };
     })
     .sort((a, b) => a.carga_total - b.carga_total);
 
-  const levantamientos = (levsRes.error ? [] : levsRes.data || []).map((lv) => ({
-    id: lv.id,
-    empresa: lv.cliente_empresa,
-    cliente_empresa: lv.cliente_empresa,
-    contacto: lv.cliente_nombre || '',
-    trabajo: lv.tipo_trabajo || '',
-    tipo_trabajo: lv.tipo_trabajo || '',
-    medidas: lv.medidas || '',
-    ubicacion: lv.ubicacion || '',
-    responsable: lv.responsable_nombre || '',
-    fecha_limite: lv.fecha_limite || null,
-    estado: lv.estado,
-    proyecto_id: lv.proyecto_id || null,
-    propuesta_id: lv.propuesta_id || null
-  }));
+  const levantamientos = (levsRes.error ? [] : levsRes.data || []).map((lv) => {
+    const fotosCount = Array.isArray(lv.fotos) ? lv.fotos.length : 0;
+    const porLlenar = !String(lv.medidas || '').trim() && fotosCount === 0;
+    return {
+      id: lv.id,
+      empresa: lv.cliente_empresa,
+      cliente_empresa: lv.cliente_empresa,
+      contacto: lv.cliente_nombre || '',
+      telefono: lv.cliente_telefono || '',
+      trabajo: lv.tipo_trabajo || '',
+      tipo_trabajo: lv.tipo_trabajo || '',
+      medidas: lv.medidas || '',
+      ubicacion: lv.ubicacion || '',
+      materiales_sugeridos: lv.materiales_sugeridos || '',
+      notas: String(lv.notas || '').slice(0, 220),
+      fotos_count: fotosCount,
+      por_llenar: porLlenar,
+      responsable: lv.responsable_nombre || '',
+      fecha_limite: lv.fecha_limite || null,
+      fecha: lv.created_at ? String(lv.created_at).slice(0, 10) : null,
+      estado: !isMasterUser && lv.estado === 'en_proyecto' ? 'pendiente' : lv.estado,
+      ...(isMasterUser ? { proyecto_id: lv.proyecto_id || null } : {}),
+      propuesta_id: lv.propuesta_id || null
+    };
+  });
 
   const leads = (leadsRes.error ? [] : leadsRes.data || []).map((l) => ({
     id: l.id,
@@ -569,10 +663,12 @@ async function buildLiveSnapshot(user) {
     empresa: l.cliente_empresa || '',
     contacto: l.cliente_nombre || '',
     telefono: l.cliente_telefono || '',
+    notas: String(l.notas || '').slice(0, 220),
     estado: l.estado || 'nuevo',
     fuente: l.fuente || 'whatsapp',
     tiene_levantamiento: Boolean(l.levantamiento_id),
-    tiene_trabajo: Boolean(l.proyecto_id),
+    tiene_pendiente: Boolean(l.pendiente_id),
+    ...(isMasterUser ? { tiene_trabajo: Boolean(l.proyecto_id) } : {}),
     fecha: l.created_at ? String(l.created_at).slice(0, 10) : null
   }));
 
@@ -613,15 +709,23 @@ async function buildLiveSnapshot(user) {
   }));
 
   const resumen = {
-    trabajos_activos: proyectos.filter((p) => p.activo).length,
-    trabajos_vencidos: proyectos.filter((p) => p.vencido).length,
-    trabajos_sin_mov_mas_3d: proyectos.filter((p) => p.activo && p.dias_sin_mov > 3).length,
-    trabajos_por_cobrar: proyectos.filter((p) => !p.pagado && (p.presupuesto_aprobado || !p.activo || p.instalado)).length,
+    ...(isMasterUser
+      ? {
+          trabajos_activos: proyectos.filter((p) => p.activo).length,
+          trabajos_vencidos: proyectos.filter((p) => p.vencido).length,
+          trabajos_sin_mov_mas_3d: proyectos.filter((p) => p.activo && p.dias_sin_mov > 3).length,
+          trabajos_por_cobrar: proyectos.filter((p) => !p.pagado && (p.presupuesto_aprobado || !p.activo || p.instalado)).length
+        }
+      : {}),
     leads_sin_contactar: leads.filter((l) => l.estado !== 'contactado').length,
-    disenos_activos: propuestas.length,
+    disenos_activos: propuestas.filter((pr) => ['por_asignar', 'en_diseno', 'cambios_solicitados', 'en_revision'].includes(pr.estado)).length,
+    disenos_por_aprobar: propuestas.filter((pr) => pr.por_aprobar).length,
     disenos_vencidos: propuestas.filter((pr) => pr.vencida).length,
+    levantamientos_totales: levantamientos.length,
+    levantamientos_por_llenar: levantamientos.filter((lv) => lv.por_llenar).length,
     compras_generales_pendientes: compras_generales.length,
-    pendientes_activos: pendientes.filter((t) => !t.completado).length
+    pendientes_activos: pendientes.filter((t) => !t.completado).length,
+    pendientes_vencidos: pendientes.filter((t) => !t.completado && t.fecha_limite && new Date(t.fecha_limite).getTime() < now).length
   };
 
   console.log(
@@ -656,7 +760,8 @@ function buildSystemInstruction(user, snapshot) {
   const equipoPrompt = (snapshot.profiles || []).map((p) => ({
     id: p.id,
     nombre: p.nombre || p.email,
-    cargo: p.cargo || p.rol
+    cargo: p.cargo || p.rol,
+    telefono: p.telefono || ''
   }));
   const pendientesPrompt = (snapshot.pendientes || []).map((t) => ({
     id: t.id,
@@ -672,23 +777,21 @@ function buildSystemInstruction(user, snapshot) {
   const levantamientosPrompt = (snapshot.levantamientos || []).map((lv) => ({
     id: lv.id,
     empresa: lv.empresa,
+    contacto: lv.contacto,
+    telefono: lv.telefono,
     trabajo: lv.trabajo,
     medidas: lv.medidas,
     ubicacion: lv.ubicacion,
+    materiales_sugeridos: lv.materiales_sugeridos,
+    notas: lv.notas,
+    fotos_count: lv.fotos_count,
+    por_llenar: lv.por_llenar,
     responsable: lv.responsable,
     fecha_limite: lv.fecha_limite || null,
-    estado: !isMasterUser && lv.estado === 'en_proyecto' ? 'pendiente' : lv.estado
+    estado: lv.estado
   }));
 
-  const resumenPrompt = isMasterUser
-    ? snapshot.resumen
-    : {
-        leads_sin_contactar: snapshot.resumen?.leads_sin_contactar || 0,
-        propuestas_activas: snapshot.resumen?.propuestas_activas || 0,
-        levantamientos_disponibles: snapshot.resumen?.levantamientos_disponibles || 0,
-        pendientes_abiertos: snapshot.resumen?.pendientes_abiertos || 0,
-        compras_generales_pendientes: snapshot.resumen?.compras_generales_pendientes || 0
-      };
+  const resumenPrompt = snapshot.resumen;
 
   const modulesDesc = isMasterUser
     ? `- Distingue siempre entre:
@@ -705,56 +808,49 @@ function buildSystemInstruction(user, snapshot) {
   * "Diseños / Propuestas" (arreglo Propuestas).
   * "Levantamientos" (arreglo Levantamientos).
   * "Compras" (Compras Generales Global's).
-- El módulo de Trabajos / Proyectos NO está activo para este usuario. Si pide crear, consultar o mover un trabajo/proyecto, indícale brevemente que ese módulo no está habilitado y ofrece crearle un Pendiente, Levantamiento o Propuesta de Diseño.`;
+- MODO TRABAJOS (REGLA ESTRICTA): El módulo de Trabajos / Proyectos está DESHABILITADO para este usuario (solo existe para Masterusuario). NO crearás, editarás ni moverás ningún trabajo ni proyecto bajo ninguna circunstancia. Si pide algo sobre un trabajo o proyecto, aclárale brevemente que ese módulo no está activo y ofrécele registrarlo como Pendiente, Levantamiento o Propuesta de Diseño.`;
+
+  const commonAdminTools = `
+- "agregar_compra_general": { "nombre": "string" }
+- "marcar_compra_general_comprada": { "compra_id": "uuid"|null, "nombre": string|null }
+- "eliminar_compra_general": { "compra_id": "uuid"|null, "nombre": string|null }
+- "crear_propuesta": { "cliente_empresa": "string", "titulo": "string", "descripcion": "string", "cliente_contacto": string|null, "cliente_telefono": string|null, "ubicacion": string|null, "medidas": string|null, "materiales_sugeridos": string|null, "disenador_id": "uuid"|null, "disenador_nombre": string|null, "prioridad": "normal"|"alta"|"urgente", "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|null, "dias_limite": number|null }
+  * Para asignar diseñador usa su id de Diseñadores en disenador_id y/o su nombre en disenador_nombre (si piden "el más libre", elige el de menor carga_total).
+  * Para la fecha usa el CALENDARIO EXACTO (YYYY-MM-DD o YYYY-MM-DDTHH:mm si indican hora). Si dicen "urgente" sin fecha, envía prioridad: "urgente", fecha_limite: null, dias_limite: null. Si no mencionan ni fecha ni urgencia, envía fecha_limite: null y dias_limite: 2.
+- "editar_propuesta": { "propuesta_id": "uuid"|null, "titulo_actual": string|null, "titulo": string|null, "cliente_empresa": string|null, "cliente_contacto": string|null, "cliente_telefono": string|null, "ubicacion": string|null, "descripcion": string|null, "medidas": string|null, "materiales_sugeridos": string|null, "prioridad": "baja"|"normal"|"alta"|"urgente"|null, "estado": "en_diseno"|"presentado_cliente"|"rechazado_cliente"|null, "disenador_id": "uuid"|"null"|null, "disenador_nombre": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|"null"|null }
+- "revisar_propuesta": { "propuesta_id": "uuid"|null, "titulo": string|null, "decision": "aprobado"|"cambios_solicitados", "comentario": string|null }
+- "comentar_propuesta": { "propuesta_id": "uuid"|null, "titulo": string|null, "texto": "string" }
+- "eliminar_propuesta": { "propuesta_id": "uuid"|null, "titulo": string|null }
+- "crear_levantamiento": { "cliente_empresa": "string", "tipo_trabajo": string|null, "medidas": string|null, "ubicacion": string|null, "cliente_nombre": string|null, "cliente_telefono": string|null, "materiales_sugeridos": string|null, "notas": string|null, "responsable_id": "uuid"|null, "responsable_nombre": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|null, "dias_limite": number|null }
+- "editar_levantamiento": { "levantamiento_id": "uuid"|null, "cliente_empresa_actual": string|null, "cliente_empresa": string|null, "tipo_trabajo": string|null, "medidas": string|null, "ubicacion": string|null, "cliente_nombre": string|null, "cliente_telefono": string|null, "materiales_sugeridos": string|null, "notas": string|null, "responsable_id": "uuid"|null, "responsable_nombre": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|"null"|null }
+- "eliminar_levantamiento": { "levantamiento_id": "uuid"|null, "cliente_empresa": string|null }
+- "levantamiento_a_propuesta": { "levantamiento_id": "uuid"|null, "cliente_empresa": string|null, "disenador_id": "uuid"|null, "disenador_nombre": string|null }
+- "crear_lead": { "titulo": "string", "cliente_empresa": string|null, "cliente_nombre": string|null, "cliente_telefono": string|null, "notas": string|null }
+- "actualizar_lead": { "lead_id": "uuid"|null, "query": string|null, "titulo": string|null, "cliente_empresa": string|null, "cliente_nombre": string|null, "cliente_telefono": string|null, "estado": "nuevo"|"contactado"|null, "notas": string|null }
+- "eliminar_lead": { "lead_id": "uuid"|null, "query": string|null }
+- "lead_a_levantamiento": { "lead_id": "uuid"|null, "query": string|null, "responsable_id": "uuid"|null, "responsable_nombre": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|null, "dias_limite": number|null }
+- "lead_a_pendiente": { "lead_id": "uuid"|null, "query": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|null, "dias_limite": number|null, "responsable_id": "uuid"|null, "responsable_nombre": string|null }
+- "configurar_meta_diseno": { "meta_cantidad": number|null, "periodo_dias": number|null, "activo": boolean|null, "reiniciar_periodo": boolean }
+- "enviar_reporte_metas": {}
+- "crear_pendiente": { "titulo": "string", "descripcion": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|null, "dias_limite": number|null, "responsable_id": "uuid"|null, "responsable_nombre": string|null, "levantamiento_id": "uuid"|null, "levantamiento_cliente": string|null }
+- "completar_pendiente": { "pendiente_id": "uuid"|null, "titulo": string|null, "completado": boolean }
+- "editar_pendiente": { "pendiente_id": "uuid"|null, "titulo_actual": string|null, "titulo": string|null, "descripcion": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|"null"|null, "dias_limite": number|null, "responsable_id": "uuid"|"self"|null, "responsable_nombre": string|null, "levantamiento_id": "uuid"|"null"|null, "levantamiento_cliente": string|null }
+- "eliminar_pendiente": { "pendiente_id": "uuid"|null, "titulo": string|null }`;
+
+  const masterOnlyTools = `
+- "mover_proyecto": { "proyecto_id": "uuid"|null, "titulo": string|null, "nuevo_estado": "columna", "motivo": string|null }
+- "crear_proyecto": { "titulo": "Tipo de trabajo - Empresa", "cliente_empresa": "string", "cliente_nombre": "string", "cliente_telefono": "string", "notas": "string", "estado": "columna", "fecha_entrega": "YYYY-MM-DD"|null }
+- "editar_proyecto": { "proyecto_id": "uuid"|null, "titulo_actual": string|null, "titulo": string|null, "cliente_empresa": string|null, "cliente_nombre": string|null, "cliente_telefono": string|null, "notas": string|null, "fecha_entrega": "YYYY-MM-DD"|"null"|null, "fecha_instalacion": "YYYY-MM-DD"|"null"|null }
+- "agregar_comentario": { "proyecto_id": "uuid"|null, "titulo": string|null, "texto": "string" }
+- "agregar_material": { "proyecto_id": "uuid"|null, "titulo": string|null, "nombre": "string", "cantidad": "string" }
+- "marcar_material_comprado": { "proyecto_id": "uuid"|null, "titulo": string|null, "material": "string", "comprado": boolean }
+- "actualizar_hito": { "proyecto_id": "uuid"|null, "titulo": string|null, "campo": "presupuesto_aprobado"|"diseno_aprobado_cliente"|"diseno_terminado"|"materiales_comprados"|"fabricado_listo"|"instalado"|"pagado_completo"|"fecha_instalacion"|"fecha_entrega", "valor": boolean|string }
+- "levantamiento_a_proyecto": { "levantamiento_id": "uuid"|null, "cliente_empresa": string|null, "columna_destino": string|null }
+- "lead_a_proyecto": { "lead_id": "uuid"|null, "query": string|null, "columna_destino": string|null }`;
 
   const toolsSection = isMasterUser
-    ? `HERRAMIENTAS:
-1. "mover_proyecto": { "proyecto_id": "uuid"|null, "titulo": string|null, "nuevo_estado": "columna", "motivo": string|null }
-2. "crear_proyecto": { "titulo": "Tipo de trabajo - Empresa", "cliente_empresa": "string", "cliente_nombre": "string", "cliente_telefono": "string", "notas": "string", "estado": "columna", "fecha_entrega": "YYYY-MM-DD"|null }
-3. "editar_proyecto": { "proyecto_id": "uuid"|null, "titulo_actual": string|null, "titulo": string|null, "cliente_empresa": string|null, "cliente_nombre": string|null, "cliente_telefono": string|null, "notas": string|null, "fecha_entrega": "YYYY-MM-DD"|"null"|null, "fecha_instalacion": "YYYY-MM-DD"|"null"|null }
-4. "agregar_comentario": { "proyecto_id": "uuid"|null, "titulo": string|null, "texto": "string" }
-5. "agregar_material": { "proyecto_id": "uuid"|null, "titulo": string|null, "nombre": "string", "cantidad": "string" }
-6. "marcar_material_comprado": { "proyecto_id": "uuid"|null, "titulo": string|null, "material": "string", "comprado": boolean }
-7. "agregar_compra_general": { "nombre": "string" }
-8. "marcar_compra_general_comprada": { "compra_id": "uuid"|null, "nombre": string|null }
-9. "actualizar_hito": { "proyecto_id": "uuid"|null, "titulo": string|null, "campo": "presupuesto_aprobado"|"diseno_aprobado_cliente"|"diseno_terminado"|"materiales_comprados"|"fabricado_listo"|"instalado"|"pagado_completo"|"fecha_instalacion"|"fecha_entrega", "valor": boolean|string }
-10. "crear_propuesta": { "cliente_empresa": "string", "titulo": "string", "descripcion": "string", "cliente_contacto": string|null, "cliente_telefono": string|null, "ubicacion": string|null, "medidas": string|null, "materiales_sugeridos": string|null, "disenador_id": "uuid"|null, "disenador_nombre": string|null, "prioridad": "normal"|"alta"|"urgente", "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|null, "dias_limite": number|null }
-  - Para asignar diseñador usa su id de Diseñadores en disenador_id y/o su nombre en disenador_nombre (si piden "el más libre", elige el de menor carga_total).
-  - Para la fecha usa el CALENDARIO EXACTO (YYYY-MM-DD o YYYY-MM-DDTHH:mm si indican hora). Si dicen "urgente" sin fecha, envía prioridad: "urgente", fecha_limite: null, dias_limite: null. Si no mencionan ni fecha ni urgencia, envía fecha_limite: null y dias_limite: 2.
-11. "editar_propuesta": { "propuesta_id": "uuid"|null, "titulo_actual": string|null, "titulo": string|null, "cliente_empresa": string|null, "cliente_contacto": string|null, "cliente_telefono": string|null, "ubicacion": string|null, "descripcion": string|null, "prioridad": "baja"|"normal"|"alta"|"urgente"|null, "disenador_id": "uuid"|null, "disenador_nombre": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|"null"|null }
-12. "crear_levantamiento": { "cliente_empresa": "string", "tipo_trabajo": string|null, "medidas": string|null, "ubicacion": string|null, "cliente_nombre": string|null, "cliente_telefono": string|null, "materiales_sugeridos": string|null, "notas": string|null, "responsable_id": "uuid"|null, "responsable_nombre": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|null, "dias_limite": number|null }
-13. "editar_levantamiento": { "levantamiento_id": "uuid"|null, "cliente_empresa_actual": string|null, "cliente_empresa": string|null, "tipo_trabajo": string|null, "medidas": string|null, "ubicacion": string|null, "cliente_nombre": string|null, "cliente_telefono": string|null, "materiales_sugeridos": string|null, "notas": string|null, "responsable_id": "uuid"|null, "responsable_nombre": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|"null"|null }
-14. "levantamiento_a_propuesta": { "levantamiento_id": "uuid"|null, "cliente_empresa": string|null, "disenador_id": "uuid"|null, "disenador_nombre": string|null }
-15. "levantamiento_a_proyecto": { "levantamiento_id": "uuid"|null, "cliente_empresa": string|null, "columna_destino": string|null }
-16. "crear_lead": { "titulo": "string", "cliente_empresa": string|null, "cliente_nombre": string|null, "cliente_telefono": string|null, "notas": string|null }
-17. "actualizar_lead": { "lead_id": "uuid"|null, "query": string|null, "estado": "nuevo"|"contactado"|null, "notas": string|null }
-18. "lead_a_levantamiento": { "lead_id": "uuid"|null, "query": string|null, "responsable_id": "uuid"|null, "responsable_nombre": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|null, "dias_limite": number|null }
-19. "lead_a_proyecto": { "lead_id": "uuid"|null, "query": string|null, "columna_destino": string|null }
-20. "configurar_meta_diseno": { "meta_cantidad": number|null, "periodo_dias": number|null, "activo": boolean|null, "reiniciar_periodo": boolean }
-21. "enviar_reporte_metas": {}
-22. "crear_pendiente": { "titulo": "string", "descripcion": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|null, "dias_limite": number|null, "responsable_id": "uuid"|null, "responsable_nombre": string|null, "levantamiento_id": "uuid"|null, "levantamiento_cliente": string|null }
-23. "completar_pendiente": { "pendiente_id": "uuid"|null, "titulo": string|null, "completado": boolean }
-24. "editar_pendiente": { "pendiente_id": "uuid"|null, "titulo_actual": string|null, "titulo": string|null, "descripcion": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|"null"|null, "dias_limite": number|null, "responsable_id": "uuid"|"self"|null, "responsable_nombre": string|null, "levantamiento_id": "uuid"|"null"|null, "levantamiento_cliente": string|null }
-25. "eliminar_pendiente": { "pendiente_id": "uuid"|null, "titulo": string|null }`
-    : `HERRAMIENTAS:
-1. "agregar_compra_general": { "nombre": "string" }
-2. "marcar_compra_general_comprada": { "compra_id": "uuid"|null, "nombre": string|null }
-3. "crear_propuesta": { "cliente_empresa": "string", "titulo": "string", "descripcion": "string", "cliente_contacto": string|null, "cliente_telefono": string|null, "ubicacion": string|null, "medidas": string|null, "materiales_sugeridos": string|null, "disenador_id": "uuid"|null, "disenador_nombre": string|null, "prioridad": "normal"|"alta"|"urgente", "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|null, "dias_limite": number|null }
-  - Para asignar diseñador usa su id de Diseñadores en disenador_id y/o su nombre en disenador_nombre (si piden "el más libre", elige el de menor carga_total).
-  - Para la fecha usa el CALENDARIO EXACTO (YYYY-MM-DD o YYYY-MM-DDTHH:mm si indican hora). Si dicen "urgente" sin fecha, envía prioridad: "urgente", fecha_limite: null, dias_limite: null. Si no mencionan ni fecha ni urgencia, envía fecha_limite: null y dias_limite: 2.
-4. "editar_propuesta": { "propuesta_id": "uuid"|null, "titulo_actual": string|null, "titulo": string|null, "cliente_empresa": string|null, "cliente_contacto": string|null, "cliente_telefono": string|null, "ubicacion": string|null, "descripcion": string|null, "prioridad": "baja"|"normal"|"alta"|"urgente"|null, "disenador_id": "uuid"|null, "disenador_nombre": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|"null"|null }
-5. "crear_levantamiento": { "cliente_empresa": "string", "tipo_trabajo": string|null, "medidas": string|null, "ubicacion": string|null, "cliente_nombre": string|null, "cliente_telefono": string|null, "materiales_sugeridos": string|null, "notas": string|null, "responsable_id": "uuid"|null, "responsable_nombre": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|null, "dias_limite": number|null }
-6. "editar_levantamiento": { "levantamiento_id": "uuid"|null, "cliente_empresa_actual": string|null, "cliente_empresa": string|null, "tipo_trabajo": string|null, "medidas": string|null, "ubicacion": string|null, "cliente_nombre": string|null, "cliente_telefono": string|null, "materiales_sugeridos": string|null, "notas": string|null, "responsable_id": "uuid"|null, "responsable_nombre": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|"null"|null }
-7. "levantamiento_a_propuesta": { "levantamiento_id": "uuid"|null, "cliente_empresa": string|null, "disenador_id": "uuid"|null, "disenador_nombre": string|null }
-8. "crear_lead": { "titulo": "string", "cliente_empresa": string|null, "cliente_nombre": string|null, "cliente_telefono": string|null, "notas": string|null }
-9. "actualizar_lead": { "lead_id": "uuid"|null, "query": string|null, "estado": "nuevo"|"contactado"|null, "notas": string|null }
-10. "lead_a_levantamiento": { "lead_id": "uuid"|null, "query": string|null, "responsable_id": "uuid"|null, "responsable_nombre": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|null, "dias_limite": number|null }
-11. "configurar_meta_diseno": { "meta_cantidad": number|null, "periodo_dias": number|null, "activo": boolean|null, "reiniciar_periodo": boolean }
-12. "enviar_reporte_metas": {}
-13. "crear_pendiente": { "titulo": "string", "descripcion": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|null, "dias_limite": number|null, "responsable_id": "uuid"|null, "responsable_nombre": string|null, "levantamiento_id": "uuid"|null, "levantamiento_cliente": string|null }
-14. "completar_pendiente": { "pendiente_id": "uuid"|null, "titulo": string|null, "completado": boolean }
-15. "editar_pendiente": { "pendiente_id": "uuid"|null, "titulo_actual": string|null, "titulo": string|null, "descripcion": string|null, "fecha_limite": "YYYY-MM-DD"|"YYYY-MM-DDTHH:mm"|"null"|null, "dias_limite": number|null, "responsable_id": "uuid"|"self"|null, "responsable_nombre": string|null, "levantamiento_id": "uuid"|"null"|null, "levantamiento_cliente": string|null }
-16. "eliminar_pendiente": { "pendiente_id": "uuid"|null, "titulo": string|null }`;
+    ? `HERRAMIENTAS:${masterOnlyTools}${commonAdminTools}`
+    : `HERRAMIENTAS:${commonAdminTools}`;
 
   const proyectosDataBlock = isMasterUser
     ? `\n- Columnas: ${JSON.stringify(snapshot.columnas)}\n- Proyectos (${snapshot.proyectos.length}): ${JSON.stringify(snapshot.proyectos)}`
@@ -769,9 +865,12 @@ REGLAS:
 - Responde en español, breve y natural para voz (2-4 frases salvo cuando el usuario pida listar leads, compras, diseños o pendientes).
 - Devuelve ÚNICAMENTE un JSON válido con esta estructura exacta:
   { "reply": "Texto de respuesta", "tools": [{ "name": "nombre_herramienta", "args": { ... } }] }
-  (Si es solo consulta, envía "tools": []).
+  (Si es solo consulta o necesitas preguntar algo antes de actuar, envía "tools": []).
 ${modulesDesc}
 - NUNCA modifiques ni borres comentarios de otros usuarios ni cambies roles de usuarios.
+- CUÁNDO PREGUNTAR ANTES DE EJECUTAR (MUY IMPORTANTE):
+  1. Si falta un dato indispensable (ej. cliente o qué diseñar en una propuesta, cliente en un levantamiento, qué cambios quiere al pedir ajustes en una propuesta, o si hay dos registros con nombres parecidos y no queda claro cuál editar/eliminar), NO inventes datos: devuelve "tools": [] y haz UNA pregunta corta y directa.
+  2. Cuando el usuario responda tu pregunta en el siguiente mensaje, combina los datos del turno anterior con la respuesta nueva y ejecuta la herramienta de inmediato.
 - Si preguntan qué diseñador está más libre, usa "carga_total" de Diseñadores.
 - EN PENDIENTES (MUY IMPORTANTE):
   1. El usuario suele dictar audios largos hablando directamente como si conversara con el empleado (ej: "Kristian, hazme el favor de revisar..."). Identifica SIEMPRE a la persona mencionada en Equipo (por primer nombre, apellido o pronunciación parecida), asígnala en responsable_id y responsable_nombre, pon un TÍTULO CORTO Y CLARO SIN EL NOMBRE NI SALUDO, y conserva el detalle completo de la orden en "descripcion".
@@ -800,25 +899,31 @@ DATOS EN VIVO:
 
 async function callModelCascade({ systemInstruction, history, userMessage }) {
   const { cascade, timeoutMs } = await getDinamoRuntime();
-  if (cascade.length === 0) {
+  const activeCascade = pickHealthyCascade(cascade);
+  if (activeCascade.length === 0) {
     throw new Error('No hay proveedores de IA configurados en el servidor.');
   }
 
-  let googleKeyIndex = 0;
   let lastError = null;
 
-  for (let i = 0; i < cascade.length; i++) {
-    const current = cascade[i];
-    let keysTried = 0;
+  for (let i = 0; i < activeCascade.length; i++) {
+    const current = activeCascade[i];
+    const triedGoogleKeys = new Set();
 
     while (true) {
       const t0 = Date.now();
+      let currentKeyIdx = -1;
       try {
         console.log(`[DINAMO] Probando ${current.id} (${current.provider})...`);
 
+        let rawText = '';
+
         if (current.provider === 'google') {
-          if (env.geminiKeys.length === 0) break;
-          const genAI = new GoogleGenerativeAI(env.geminiKeys[googleKeyIndex]);
+          currentKeyIdx = getNextHealthyGeminiKeyIndex(triedGoogleKeys);
+          if (currentKeyIdx === -1) break;
+          triedGoogleKeys.add(currentKeyIdx);
+
+          const genAI = new GoogleGenerativeAI(env.geminiKeys[currentKeyIdx]);
           const geminiHistory = history.map((h) => ({
             role: h.role === 'assistant' ? 'model' : 'user',
             parts: [{ text: h.content }]
@@ -852,11 +957,8 @@ async function callModelCascade({ systemInstruction, history, userMessage }) {
               throw gErr;
             }
           }
-          console.log(`[DINAMO] OK ${current.id} en ${Date.now() - t0}ms`);
-          return { text: res.response.text(), model: current.id };
-        }
-
-        if (current.provider === 'groq') {
+          rawText = res.response.text();
+        } else if (current.provider === 'groq') {
           const messages = [
             { role: 'system', content: `${systemInstruction}\nResponde SOLO JSON válido.` },
             ...history,
@@ -883,11 +985,8 @@ async function callModelCascade({ systemInstruction, history, userMessage }) {
           }
 
           const data = await resp.json();
-          console.log(`[DINAMO] OK ${current.id} en ${Date.now() - t0}ms`);
-          return { text: data.choices?.[0]?.message?.content || '', model: current.id };
-        }
-
-        if (current.provider === 'cohere') {
+          rawText = data.choices?.[0]?.message?.content || '';
+        } else if (current.provider === 'cohere') {
           const resp = await fetch('https://api.cohere.com/v1/chat', {
             method: 'POST',
             signal: AbortSignal.timeout(timeoutMs),
@@ -912,22 +1011,40 @@ async function callModelCascade({ systemInstruction, history, userMessage }) {
           }
 
           const data = await resp.json();
-          console.log(`[DINAMO] OK ${current.id} en ${Date.now() - t0}ms`);
-          return { text: data.text || '', model: current.id };
+          rawText = data.text || '';
+        } else {
+          break;
         }
 
-        break;
+        if (!rawText || !rawText.trim()) {
+          throw new Error(`Respuesta vacía de ${current.id}`);
+        }
+        const parsed = safeParseJson(rawText, null);
+        if (!parsed || typeof parsed !== 'object' || (!parsed.reply && !parsed.tools && !parsed.tool)) {
+          throw new Error(`JSON inválido o incompleto de ${current.id}`);
+        }
+
+        if (current.provider === 'google' && currentKeyIdx !== -1) {
+          markGeminiKeySuccess(currentKeyIdx);
+        }
+        markModelSuccess(current.provider, current.id);
+        console.log(`[DINAMO] OK ${current.id} en ${Date.now() - t0}ms`);
+        return { parsed, text: rawText, model: current.id };
       } catch (err) {
         lastError = err;
         console.warn(`[DINAMO] Falló ${current.id} (${Date.now() - t0}ms): ${err.message}`);
 
-        const isQuota = /429|insufficient_quota|Resource has been exhausted/i.test(err.message);
-        if (current.provider === 'google' && isQuota && keysTried + 1 < env.geminiKeys.length) {
-          keysTried++;
-          googleKeyIndex = (googleKeyIndex + 1) % env.geminiKeys.length;
-          console.warn(`[DINAMO] Rotando llave Gemini (${keysTried + 1}/${env.geminiKeys.length})...`);
-          continue;
+        const isKeyAuthOrQuota = /429|403|api key not valid|insufficient_quota|Resource has been exhausted/i.test(
+          err.message
+        );
+        if (current.provider === 'google' && isKeyAuthOrQuota && currentKeyIdx !== -1) {
+          markGeminiKeyFailure(currentKeyIdx, err.message);
+          if (triedGoogleKeys.size < env.geminiKeys.length) {
+            console.warn(`[DINAMO] Rotando llave Gemini (${triedGoogleKeys.size + 1}/${env.geminiKeys.length})...`);
+            continue;
+          }
         }
+        markModelFailure(current.provider, current.id, err.message);
         break;
       }
     }
@@ -1217,6 +1334,20 @@ async function executeTool(tool, user, snapshot, context = {}) {
     return { reply: `Listo, marqué **${target.nombre}** como comprado.`, mutated: true };
   }
 
+  if (name === 'eliminar_compra_general') {
+    if (!isAdminUser) {
+      return { reply: 'Solo los administradores y el master pueden eliminar compras.', mutated: false };
+    }
+    const target = findCompraGeneralInSnapshot(snapshot.compras_generales, args.compra_id, args.nombre);
+    if (!target) return { reply: 'No encontré esa compra pendiente en la lista general.', mutated: false };
+
+    const { error } = await supabase.from('compras_generales').delete().eq('id', target.id);
+    if (error) throw error;
+
+    await writeAudit(user, 'Eliminó compra general de Global\'s (Dinamo)', { item: target.nombre });
+    return { reply: `Listo, eliminé **${target.nombre}** de la lista de compras.`, mutated: true };
+  }
+
   if (name === 'actualizar_hito') {
     const boolFields = new Set([
       'presupuesto_aprobado',
@@ -1366,12 +1497,51 @@ async function executeTool(tool, user, snapshot, context = {}) {
         updates.fecha_limite = null;
       }
     }
+    if (['en_diseno', 'presentado_cliente', 'rechazado_cliente'].includes(args.estado)) {
+      updates.estado = args.estado;
+    }
+
+    if (args.medidas !== undefined || args.materiales_sugeridos !== undefined) {
+      const { data: fullProp } = await supabase
+        .from('propuestas_diseno')
+        .select('hoja_levantamiento')
+        .eq('id', match.id)
+        .single();
+      const hoja = fullProp?.hoja_levantamiento && typeof fullProp.hoja_levantamiento === 'object'
+        ? { ...fullProp.hoja_levantamiento }
+        : {};
+      if (args.medidas !== undefined && args.medidas !== null) {
+        hoja.medidas = String(args.medidas).trim();
+      }
+      if (args.materiales_sugeridos !== undefined && args.materiales_sugeridos !== null) {
+        hoja.materiales_sugeridos = String(args.materiales_sugeridos).trim();
+      }
+      updates.hoja_levantamiento = hoja;
+    }
+
     if (args.disenador_id !== undefined || args.disenador_nombre) {
-      const dis =
-        findProfileInSnapshot(snapshot.disenadores, args.disenador_id, args.disenador_nombre) ||
-        findProfileInSnapshot(snapshot.profiles, args.disenador_id, args.disenador_nombre);
-      updates.disenador_id = dis ? dis.id : null;
-      if (dis) updates.estado = 'en_diseno';
+      const normDisName = normalizeMatch(args.disenador_nombre);
+      const wantsUnassign =
+        args.disenador_id === null ||
+        args.disenador_id === 'null' ||
+        ['ninguno', 'sin asignar', 'nadie', 'quitar'].includes(normDisName);
+
+      if (wantsUnassign) {
+        updates.disenador_id = null;
+        updates.estado = 'por_asignar';
+      } else {
+        const dis =
+          findProfileInSnapshot(snapshot.disenadores, args.disenador_id, args.disenador_nombre) ||
+          findProfileInSnapshot(snapshot.profiles, args.disenador_id, args.disenador_nombre);
+        if (!dis) {
+          return {
+            reply: `No encontré al diseñador "${args.disenador_nombre || args.disenador_id}" en el equipo activo.`,
+            mutated: false
+          };
+        }
+        updates.disenador_id = dis.id;
+        updates.estado = 'en_diseno';
+      }
     }
     if (args.fecha_limite !== undefined) {
       updates.fecha_limite = parseCaracasDeadline(args.fecha_limite, null);
@@ -1398,6 +1568,146 @@ async function executeTool(tool, user, snapshot, context = {}) {
       reply: `Actualicé la propuesta **${updated.titulo}** (${updated.cliente_empresa}).`,
       mutated: true
     };
+  }
+
+  if (name === 'revisar_propuesta') {
+    const canApprove = ['master', 'direccion_general', 'director_comercial', 'gerente_operaciones'].includes(user.rol);
+    if (!canApprove) {
+      return { reply: 'Solo Dirección o Gerencia de Operaciones pueden aprobar o pedir cambios en diseños.', mutated: false };
+    }
+    const match = findPropuestaInSnapshot(snapshot.propuestas, args.propuesta_id, args.titulo);
+    if (!match) return { reply: 'No encontré esa propuesta de diseño.', mutated: false };
+
+    const decision = args.decision === 'cambios_solicitados' ? 'cambios_solicitados' : 'aprobado';
+    const comentario = String(args.comentario || '').trim();
+    if (decision === 'cambios_solicitados' && !comentario) {
+      return {
+        reply: `Indícame qué cambios debe hacer el diseñador en **${match.titulo}** (${match.empresa}).`,
+        mutated: false
+      };
+    }
+
+    const { data: vers } = await supabase
+      .from('propuesta_versiones')
+      .select('*')
+      .eq('propuesta_id', match.id)
+      .order('version_num', { ascending: false })
+      .limit(1);
+    const latestVer = vers?.[0] || null;
+    if (!latestVer) {
+      return {
+        reply: `La propuesta **${match.titulo}** aún no tiene entregas subidas por el diseñador para revisar.`,
+        mutated: false
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    const { error: verErr } = await supabase
+      .from('propuesta_versiones')
+      .update({
+        estado_revision: decision,
+        revisado_por: user.id,
+        comentario_revision: comentario || null,
+        revisado_at: nowIso
+      })
+      .eq('id', latestVer.id);
+    if (verErr) throw verErr;
+
+    const nextEstado = decision === 'aprobado' ? 'aprobado_interno' : 'cambios_solicitados';
+    const { error: propErr } = await supabase
+      .from('propuestas_diseno')
+      .update({
+        estado: nextEstado,
+        ...(decision === 'aprobado' ? { aprobado_por: user.id, fecha_aprobacion_interna: nowIso } : {})
+      })
+      .eq('id', match.id);
+    if (propErr) throw propErr;
+
+    await supabase.from('propuesta_mensajes').insert([
+      {
+        propuesta_id: match.id,
+        autor_id: user.id,
+        tipo: 'sistema',
+        contenido:
+          decision === 'aprobado'
+            ? `Aprobó internamente la Propuesta v${latestVer.version_num}.${comentario ? ` Comentario: ${comentario}` : ''}`
+            : `Solicitó cambios en la Propuesta v${latestVer.version_num}: ${comentario}`
+      }
+    ]);
+
+    await writeAudit(
+      user,
+      decision === 'aprobado' ? 'Aprobó propuesta de diseño (Dinamo)' : 'Solicitó cambios en propuesta (Dinamo)',
+      { propuesta_id: match.id, titulo: match.titulo, version: latestVer.version_num }
+    );
+
+    return {
+      reply:
+        decision === 'aprobado'
+          ? `Listo, aprobé la entrega v${latestVer.version_num} de **${match.titulo}** (${match.empresa}).`
+          : `Listo, solicité cambios en la v${latestVer.version_num} de **${match.titulo}** (${match.empresa}).`,
+      mutated: true
+    };
+  }
+
+  if (name === 'comentar_propuesta') {
+    const match = findPropuestaInSnapshot(snapshot.propuestas, args.propuesta_id, args.titulo);
+    const texto = String(args.texto || '').trim();
+    if (!match || !texto) {
+      return { reply: 'Indícame la propuesta y el mensaje que deseas enviar al chat del diseño.', mutated: false };
+    }
+    const { error } = await supabase.from('propuesta_mensajes').insert([
+      {
+        propuesta_id: match.id,
+        autor_id: user.id,
+        tipo: 'texto',
+        contenido: texto
+      }
+    ]);
+    if (error) throw error;
+    return { reply: `Mensaje enviado al diseño **${match.titulo}** (${match.empresa}).`, mutated: true };
+  }
+
+  if (name === 'eliminar_propuesta') {
+    const canDel = ['master', 'direccion_general', 'director_comercial'].includes(user.rol);
+    if (!canDel) {
+      return { reply: 'Solo Dirección General o Director Comercial pueden eliminar propuestas de diseño.', mutated: false };
+    }
+    const match = findPropuestaInSnapshot(snapshot.propuestas, args.propuesta_id, args.titulo);
+    if (!match) return { reply: 'No encontré esa propuesta para eliminarla.', mutated: false };
+
+    const [{ data: prop }, { data: msgs }, { data: vers }] = await Promise.all([
+      supabase.from('propuestas_diseno').select('*').eq('id', match.id).single(),
+      supabase.from('propuesta_mensajes').select('media_path').eq('propuesta_id', match.id),
+      supabase.from('propuesta_versiones').select('archivos, audio_revision_path').eq('propuesta_id', match.id)
+    ]);
+    if (!prop) return { reply: 'No encontré esa propuesta.', mutated: false };
+
+    const mediaToClean = [];
+    if (!prop.proyecto_convertido_id) {
+      for (const f of prop.archivos_referencia || []) mediaToClean.push(f);
+      for (const v of vers || []) {
+        for (const f of v.archivos || []) mediaToClean.push(f);
+        if (v.audio_revision_path) mediaToClean.push(v.audio_revision_path);
+      }
+    }
+    for (const m of msgs || []) {
+      if (m.media_path) mediaToClean.push(m.media_path);
+    }
+    if (mediaToClean.length > 0) {
+      await destroyCloudinaryItems(mediaToClean).catch(() => {});
+    }
+
+    await writeAudit(user, 'Eliminó propuesta de diseño (Dinamo)', {
+      propuesta_id: prop.id,
+      titulo: prop.titulo,
+      empresa: prop.cliente_empresa
+    });
+
+    const { error } = await supabase.from('propuestas_diseno').delete().eq('id', prop.id);
+    if (error) throw error;
+
+    return { reply: `Listo, eliminé la propuesta **${prop.titulo}** (${prop.cliente_empresa}).`, mutated: true };
   }
 
   if (name === 'crear_levantamiento') {
@@ -1577,6 +1887,41 @@ async function executeTool(tool, user, snapshot, context = {}) {
       reply: `Listo, actualicé el levantamiento de **${updated.cliente_empresa}**${newAssigneeName ? ` y quedó encargado a **${newAssigneeName}**` : ''}.`,
       mutated: true
     };
+  }
+
+  if (name === 'eliminar_levantamiento') {
+    if (!isAdminUser) {
+      return { reply: 'Solo los administradores y el master pueden eliminar levantamientos.', mutated: false };
+    }
+    const match = findLevantamientoInSnapshot(
+      snapshot.levantamientos,
+      args.levantamiento_id,
+      args.cliente_empresa
+    );
+    if (!match) return { reply: 'No encontré esa hoja de levantamiento.', mutated: false };
+
+    const { data: lev } = await supabase.from('levantamientos').select('*').eq('id', match.id).single();
+    if (!lev) return { reply: 'No encontré esa hoja de levantamiento.', mutated: false };
+
+    await writeAudit(user, 'Eliminó Hoja de Levantamiento (Dinamo)', {
+      levantamiento_id: lev.id,
+      cliente: lev.cliente_empresa
+    });
+
+    if (!lev.propuesta_id && !lev.proyecto_id && Array.isArray(lev.fotos) && lev.fotos.length > 0) {
+      await destroyCloudinaryItems(lev.fotos).catch(() => {});
+    }
+
+    const { error } = await supabase.from('levantamientos').delete().eq('id', lev.id);
+    if (error) throw error;
+
+    try {
+      await supabase.from('leads').update({ levantamiento_id: null }).eq('levantamiento_id', String(lev.id));
+    } catch {
+      // opcional
+    }
+
+    return { reply: `Listo, eliminé el levantamiento de **${lev.cliente_empresa}**.`, mutated: true };
   }
 
   if (name === 'levantamiento_a_propuesta') {
@@ -1772,14 +2117,117 @@ async function executeTool(tool, user, snapshot, context = {}) {
     if (!target) return { reply: 'No encontré ese lead.', mutated: false };
 
     const updates = { updated_at: new Date().toISOString() };
+    if (args.titulo && String(args.titulo).trim()) updates.titulo = String(args.titulo).trim();
+    if (args.cliente_empresa !== undefined && args.cliente_empresa !== null) {
+      updates.cliente_empresa = String(args.cliente_empresa).trim();
+    }
+    if (args.cliente_nombre !== undefined && args.cliente_nombre !== null) {
+      updates.cliente_nombre = String(args.cliente_nombre).trim();
+    }
+    if (args.cliente_telefono !== undefined && args.cliente_telefono !== null) {
+      updates.cliente_telefono = String(args.cliente_telefono).trim();
+    }
     if (args.estado === 'contactado' || args.estado === 'nuevo') updates.estado = args.estado;
     if (args.notas !== undefined && args.notas !== null) updates.notas = String(args.notas).trim();
+
+    if (Object.keys(updates).length <= 1) {
+      return { reply: 'No indicaste qué cambio aplicar al lead.', mutated: false };
+    }
 
     const { error } = await supabase.from('leads').update(updates).eq('id', target.id);
     if (error) throw error;
     return {
-      reply: `Actualicé el lead **${target.titulo}**${updates.estado ? ` (${updates.estado})` : ''}.`,
+      reply: `Actualicé el lead **${updates.titulo || target.titulo}**${updates.estado ? ` (${updates.estado})` : ''}.`,
       mutated: true
+    };
+  }
+
+  if (name === 'eliminar_lead') {
+    if (!isAdminUser) {
+      return { reply: 'Solo los administradores y el master pueden eliminar leads.', mutated: false };
+    }
+    const target = findLeadInSnapshot(snapshot.leads, args.lead_id, args.query);
+    if (!target) return { reply: 'No encontré ese lead.', mutated: false };
+
+    await writeAudit(user, 'Eliminó Lead (Dinamo)', { lead_id: target.id, titulo: target.titulo });
+    const { error } = await supabase.from('leads').delete().eq('id', target.id);
+    if (error) throw error;
+
+    return { reply: `Listo, eliminé el lead **${target.titulo}**.`, mutated: true };
+  }
+
+  if (name === 'lead_a_pendiente') {
+    const target = findLeadInSnapshot(snapshot.leads, args.lead_id, args.query);
+    if (!target) return { reply: 'No encontré ese lead.', mutated: false };
+
+    const { data: lead } = await supabase.from('leads').select('*').eq('id', target.id).single();
+    if (!lead) return { reply: 'No encontré ese lead.', mutated: false };
+    if (lead.pendiente_id) {
+      return { reply: `El lead **${lead.titulo}** ya tiene un pendiente creado.`, mutated: false };
+    }
+
+    let respProfile = null;
+    if (isAdminUser && (args.responsable_id || args.responsable_nombre)) {
+      const normResp = normalizeMatch(args.responsable_nombre || args.responsable_id);
+      if (normResp && !['yo', 'mi', 'self', 'propio'].includes(normResp)) {
+        respProfile = findProfileInSnapshot(snapshot.profiles, args.responsable_id, args.responsable_nombre);
+        if (!respProfile) {
+          return {
+            reply: `No encontré a "${args.responsable_nombre || args.responsable_id}" en el equipo activo.`,
+            mutated: false
+          };
+        }
+      }
+    }
+
+    const fechaLimiteIso = parseCaracasDeadline(args.fecha_limite, args.dias_limite ?? null);
+    const titulo = lead.cliente_empresa && !normalizeMatch(lead.titulo).includes(normalizeMatch(lead.cliente_empresa))
+      ? `Seguimiento: ${lead.titulo} - ${lead.cliente_empresa}`
+      : `Seguimiento: ${lead.titulo}`;
+    const descParts = [
+      lead.cliente_nombre ? `Contacto: ${lead.cliente_nombre}` : '',
+      lead.cliente_telefono ? `Tel: ${lead.cliente_telefono}` : '',
+      lead.notas || ''
+    ].filter(Boolean);
+
+    const { data: created, error } = await supabase
+      .from('pendientes')
+      .insert([
+        {
+          user_id: user.id,
+          responsable_id: respProfile ? respProfile.id : user.id,
+          responsable_nombre: respProfile ? respProfile.nombre || respProfile.email || '' : user.nombre || '',
+          creado_por_nombre: user.nombre || '',
+          titulo,
+          descripcion: descParts.join(' · '),
+          fecha_limite: fechaLimiteIso,
+          imagenes: [],
+          completado: false
+        }
+      ])
+      .select('id, titulo, responsable_nombre')
+      .single();
+
+    if (error) throw error;
+    try {
+      await supabase
+        .from('leads')
+        .update({ pendiente_id: String(created.id), updated_at: new Date().toISOString() })
+        .eq('id', lead.id);
+    } catch {
+      // opcional
+    }
+
+    await writeAudit(user, 'Creó Pendiente desde Lead (Dinamo)', {
+      lead_id: lead.id,
+      pendiente_id: created.id
+    });
+
+    const assignedOther = respProfile && respProfile.id !== user.id;
+    return {
+      reply: `Listo, convertí el lead en el pendiente **${created.titulo}**${assignedOther ? ` asignado a **${respProfile.nombre}**` : ''}.`,
+      mutated: true,
+      createdPendienteId: created.id
     };
   }
 
@@ -1966,7 +2414,6 @@ async function executeTool(tool, user, snapshot, context = {}) {
       return { reply: 'Necesito saber qué tarea quieres anotar en tus pendientes.', mutated: false };
     }
     const fechaLimiteIso = parseCaracasDeadline(args.fecha_limite, args.dias_limite ?? null);
-    const isAdminUser = ['master', 'direccion_general', 'director_comercial', 'gerente_operaciones', 'admin_rrhh'].includes(user.rol);
 
     let respProfile = null;
     if (isAdminUser && (args.responsable_id || args.responsable_nombre)) {
@@ -2088,13 +2535,19 @@ async function executeTool(tool, user, snapshot, context = {}) {
     if (args.descripcion !== undefined && args.descripcion !== null) {
       updates.descripcion = String(args.descripcion).trim();
     }
-    if (args.fecha_limite !== undefined && args.fecha_limite !== null) {
-      updates.fecha_limite = args.fecha_limite === 'null' ? null : parseCaracasDeadline(args.fecha_limite, null);
-    } else if (args.dias_limite !== undefined && args.dias_limite !== null) {
-      updates.fecha_limite = parseCaracasDeadline(null, args.dias_limite);
+    const fechaLimiteIso =
+      args.fecha_limite !== undefined && args.fecha_limite !== null
+        ? args.fecha_limite === 'null'
+          ? null
+          : parseCaracasDeadline(args.fecha_limite, null)
+        : args.dias_limite !== undefined && args.dias_limite !== null
+          ? parseCaracasDeadline(null, args.dias_limite)
+          : undefined;
+
+    if (fechaLimiteIso !== undefined) {
+      updates.fecha_limite = fechaLimiteIso;
     }
 
-    const isAdminUser = ['master', 'direccion_general', 'director_comercial', 'gerente_operaciones', 'admin_rrhh'].includes(user.rol);
     if (isAdminUser && (args.responsable_id || args.responsable_nombre)) {
       const normResp = normalizeMatch(args.responsable_nombre || args.responsable_id);
       if (['yo', 'mi', 'self', 'propio'].includes(normResp)) {
@@ -2183,7 +2636,7 @@ async function executeTool(tool, user, snapshot, context = {}) {
     };
   }
 
-  return { reply: 'No reconocí esa acción.', mutated: false };
+  return { reply: 'No reconocí esa acción.', mutated: false, unknownTool: true };
 }
 
 function normalizeToolCall(rawTool) {
@@ -2215,13 +2668,11 @@ export async function processDinamoMessage({ user, message, reset = false, voice
   const snapshot = await buildLiveSnapshot(user);
   const systemInstruction = buildSystemInstruction(user, snapshot);
 
-  const { text: raw, model } = await callModelCascade({
+  const { parsed, model } = await callModelCascade({
     systemInstruction,
     history: entry.history,
     userMessage: message
   });
-
-  const parsed = safeParseJson(raw, { reply: raw, tools: [] });
 
   let toolList = [];
   if (Array.isArray(parsed?.tools)) {
@@ -2252,8 +2703,12 @@ export async function processDinamoMessage({ user, message, reset = false, voice
       }
     }
 
+    const allUnknown = results.length > 0 && results.every((r) => r.unknownTool);
     const allCreatedPropuestas = results.length > 0 && results.every((r) => r.createdPropuesta);
-    if (allCreatedPropuestas && results.length > 1) {
+
+    if (allUnknown && !mutated && parsed?.reply && String(parsed.reply).trim()) {
+      finalReply = String(parsed.reply).trim();
+    } else if (allCreatedPropuestas && results.length > 1) {
       finalReply = `Listo, creé ${results.length} propuestas separadas: ${results.map((r) => r.reply).join(' · ')}.`;
     } else if (allCreatedPropuestas && results.length === 1) {
       finalReply = `Listo, creé la propuesta ${results[0].reply}.`;
@@ -2272,6 +2727,10 @@ export async function processDinamoMessage({ user, message, reset = false, voice
     { role: 'assistant', content: finalReply }
   ].slice(-MAX_HISTORY);
 
+  if (!sessions.has(user.id) && sessions.size >= MAX_SESSIONS) {
+    const oldestUserId = sessions.keys().next().value;
+    if (oldestUserId !== undefined) sessions.delete(oldestUserId);
+  }
   sessions.set(user.id, { history: nextHistory, updatedAt: Date.now() });
 
   return { reply: finalReply, model, mutated, createdPendienteIds };
