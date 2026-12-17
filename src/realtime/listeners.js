@@ -23,6 +23,13 @@ const ADMIN_BUYER_ROLES = ['admin_rrhh', 'direccion_general', 'master'];
 
 const ACTOR_TTL_MS = 20_000;
 
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, v] of recentActors.entries()) {
+    if (now - v.ts > ACTOR_TTL_MS) recentActors.delete(k);
+  }
+}, 15 * 60 * 1000).unref();
+
 function recordActor(entityType, entityId, userId) {
   if (!entityType || !entityId || !userId) return;
   const key = `${entityType}:${String(entityId)}`;

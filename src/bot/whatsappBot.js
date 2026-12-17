@@ -110,15 +110,34 @@ export function getBotDiagnostics() {
   };
 }
 
+const MAX_ACTIVE_CHATS = 200;
+const MAX_JID_ALIASES = 500;
+const MAX_PROCESSED_MSG_IDS = 2000;
+
 setInterval(() => {
   const now = Date.now();
   for (const [key, entry] of activeChats.entries()) {
     if (now - entry.updatedAt > CHAT_TTL_MS) activeChats.delete(key);
   }
+  while (activeChats.size > MAX_ACTIVE_CHATS) {
+    const oldest = activeChats.keys().next().value;
+    if (!oldest) break;
+    activeChats.delete(oldest);
+  }
   for (const [key, expiresAt] of humanPausedChats.entries()) {
     if (now > expiresAt) humanPausedChats.delete(key);
   }
-}, 30 * 60 * 1000);
+  while (jidAliasMap.size > MAX_JID_ALIASES) {
+    const oldest = jidAliasMap.keys().next().value;
+    if (!oldest) break;
+    jidAliasMap.delete(oldest);
+  }
+  while (processedMsgIds.size > MAX_PROCESSED_MSG_IDS) {
+    const oldest = processedMsgIds.values().next().value;
+    if (!oldest) break;
+    processedMsgIds.delete(oldest);
+  }
+}, 30 * 60 * 1000).unref();
 
 function stripDeviceFromJid(jid) {
   if (!jid || typeof jid !== 'string') return '';

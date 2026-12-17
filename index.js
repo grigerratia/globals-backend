@@ -32,7 +32,7 @@ app.use(cors({
   allowedHeaders: ['Content-Type', 'Authorization']
 }));
 
-app.use(express.json({ limit: '15mb' }));
+app.use(express.json({ limit: '10mb' }));
 
 app.use('/', systemRoutes);
 app.use('/api/admin', adminRoutes);
@@ -97,6 +97,16 @@ const server = app.listen(env.port, async () => {
       }
     }, 14 * 60 * 1000);
   }
+
+  // Monitor silencioso de RAM: solo avisa en logs si RSS supera 380 MB
+  setInterval(() => {
+    const mem = process.memoryUsage();
+    const rssMb = Math.round(mem.rss / 1024 / 1024);
+    if (rssMb >= 380) {
+      const heapMb = Math.round(mem.heapUsed / 1024 / 1024);
+      console.warn(`[MEMORY WARN] RSS=${rssMb}MB heapUsed=${heapMb}MB`);
+    }
+  }, 5 * 60 * 1000).unref();
 });
 
 async function handleShutdown(signal) {

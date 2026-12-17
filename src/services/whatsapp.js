@@ -38,6 +38,30 @@ export const botSentMessageIds = new Set();
 const waMessageQueue = [];
 let isProcessingWaQueue = false;
 const verifiedJidCache = new Map();
+const MAX_VERIFIED_JID_CACHE = 400;
+const MAX_SIGNAL_KEYS_CACHE = 500;
+
+function setVerifiedJidCache(jid, entry) {
+  if (verifiedJidCache.size >= MAX_VERIFIED_JID_CACHE) {
+    const now = Date.now();
+    for (const [k, v] of verifiedJidCache.entries()) {
+      if (v.expiresAt <= now) verifiedJidCache.delete(k);
+    }
+    while (verifiedJidCache.size >= MAX_VERIFIED_JID_CACHE) {
+      const oldestKey = verifiedJidCache.keys().next().value;
+      if (!oldestKey) break;
+      verifiedJidCache.delete(oldestKey);
+    }
+  }
+  verifiedJidCache.set(jid, entry);
+}
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, v] of verifiedJidCache.entries()) {
+    if (v.expiresAt <= now) verifiedJidCache.delete(k);
+  }
+}, 30 * 60 * 1000).unref();
 
 export function registerWhatsAppHandler(onMessage) {
   if (typeof onMessage === 'function') {
@@ -118,11 +142,11 @@ async function resolveCanonicalJid(jid) {
     const match = Array.isArray(results) ? results[0] : null;
     if (match && match.exists) {
       const canonical = match.jid || jid;
-      verifiedJidCache.set(jid, { jid: canonical, exists: true, expiresAt: Date.now() + 30 * 60 * 1000 });
+      setVerifiedJidCache(jid, { jid: canonical, exists: true, expiresAt: Date.now() + 30 * 60 * 1000 });
       return canonical;
     }
     if (match && match.exists === false) {
-      verifiedJidCache.set(jid, { jid, exists: false, expiresAt: Date.now() + 10 * 60 * 1000 });
+      setVerifiedJidCache(jid, { jid, exists: false, expiresAt: Date.now() + 10 * 60 * 1000 });
       throw new Error(`Número no registrado en WhatsApp (${jid})`);
     }
   } catch (err) {
@@ -196,6 +220,15 @@ async function useSupabaseAuthState(tableName = 'whatsapp_auth') {
 
   const creds = (await readData('creds')) || initAuthCreds();
   const keysCache = new Map();
+  const putSignalKeyCache = (key, value) => {
+    if (keysCache.has(key)) keysCache.delete(key);
+    keysCache.set(key, value);
+    while (keysCache.size > MAX_SIGNAL_KEYS_CACHE) {
+      const oldest = keysCache.keys().next().value;
+      if (!oldest) break;
+      keysCache.delete(oldest);
+    }
+  };
 
   return {
     state: {
@@ -228,7 +261,7 @@ async function useSupabaseAuthState(tableName = 'whatsapp_auth') {
             for (const { id, key } of missingKeys) {
               const raw = rowMap.get(key);
               let value = raw ? JSON.parse(JSON.stringify(raw), BufferJSON.reviver) : null;
-              if (value) keysCache.set(key, value);
+              if (value) putSignalKeyCache(key, value);
               if (type === 'app-state-sync-key' && value) {
                 value = proto.Message.AppStateSyncKeyData.fromObject(value);
               }
@@ -247,7 +280,7 @@ async function useSupabaseAuthState(tableName = 'whatsapp_auth') {
               const value = data[category][id];
               const key = `${category}-${id}`;
               if (value) {
-                keysCache.set(key, value);
+                putSignalKeyCache(key, value);
                 rowsToUpsert.push({
                   id: key,
                   data: JSON.parse(JSON.stringify(value, BufferJSON.replacer))
@@ -456,6 +489,7 @@ export async function connectToWhatsApp(onMessage, { skipStartupDelay = false } 
       },
       logger: waLogger,
       syncFullHistory: false,
+      shouldSyncHistoryMessage: () => false,
       markOnlineOnConnect: false,
       connectTimeoutMs: 60000,
       keepAliveIntervalMs: 25000
